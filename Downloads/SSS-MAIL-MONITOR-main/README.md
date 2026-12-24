@@ -284,5 +284,5 @@ python -m alembic upgrade head
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --env-file .env
 
 ## Start Frontend
-cd frontend
+cd frontend - install npm install if u are creating a new one
 npm run dev

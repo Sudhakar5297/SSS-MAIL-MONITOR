@@ -206,7 +206,7 @@ export default function SettingsView({ dashboard, directMode }) {
     <div className="page-intro">
       <div>
         <span className="eyebrow">APPLICATION CONFIGURATION</span>
-        <h1>Settings</h1>
+        <h1>Administration Settings</h1>
         <p>Authentication, role-based access, and application controls.</p>
       </div>
     </div>

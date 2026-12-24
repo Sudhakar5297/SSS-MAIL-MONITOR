@@ -5,6 +5,7 @@ import {
   getLocalUsers,
   getRbacCatalog,
 } from '../api/mailMonitor.js'
+import PrincipalAccessPanel from './PrincipalAccessPanel.jsx'
 
 const emptyUser = {
   username: '',
@@ -120,5 +121,6 @@ export default function UsersManagementView() {
         </div>
       </section>
     </div>
+    <PrincipalAccessPanel refreshKey={users.length} />
   </section>
 }

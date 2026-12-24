@@ -11,6 +11,8 @@ import {
   Timer,
   Trash2,
 } from 'lucide-react'
+
+import MailboxGrantsPanel from './MailboxGrantsPanel.jsx'
 import { useEffect, useState } from 'react'
 import {
   configureConnectorCredentials,
@@ -274,5 +276,6 @@ export default function MailboxConnectorView({ dashboard }) {
         {!status?.mailboxes.length && <div className="connector-empty"><Timer size={18} /> No source mailbox has been configured.</div>}
       </div>
     </section>
+    {dashboard.permissions?.canManageAccess && <MailboxGrantsPanel refreshKey={status?.mailboxes.length} />}
   </section>
 }
