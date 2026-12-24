@@ -7,21 +7,27 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/sysnet_mail_monitor")
 
 from backend.app.database import Base
 from backend.app.graph_sync import GraphClient, GraphSettings, GraphSyncError, sync_folder
-from backend.app.models import AuditEvent, Delivery, GraphSyncCursor, Mailbox, OutboxEvent
+from backend.app.models import AlertSchedule, AuditEvent, Delivery, GraphSyncCursor, Mailbox, OutboxEvent
 
 
 class FakeGraphClient:
-    def __init__(self, pages):
+    def __init__(self, pages, message_details=None):
         self.pages = pages
         self.requested = []
+        self.message_details = message_details or {}
+        self.requested_message_details = []
 
     def delta_pages(self, mailbox_email, folder_id, delta_link, initial_sync_from):
         self.requested.append((mailbox_email, folder_id, delta_link, initial_sync_from))
         yield from self.pages
+
+    def get_message(self, mailbox_email, provider_message_id):
+        self.requested_message_details.append((mailbox_email, provider_message_id))
+        return self.message_details[provider_message_id]
 
 
 class GraphSyncTests(unittest.TestCase):
@@ -86,6 +92,8 @@ class GraphSyncTests(unittest.TestCase):
         self.assertEqual(self.mailbox.health_status, "healthy")
         self.assertEqual(self.session.scalar(select(func.count()).select_from(AuditEvent)), 1)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(OutboxEvent)), 1)
+        alert = self.session.scalar(select(AlertSchedule))
+        self.assertEqual(alert.due_at, self.received_at + timedelta(minutes=10))
 
     def test_delta_replay_updates_metadata_without_duplicate_delivery_or_acknowledgement(self):
         initial = FakeGraphClient([(
@@ -96,7 +104,7 @@ class GraphSyncTests(unittest.TestCase):
         sync_folder(self.session, initial, self.cursor, now=self.now)
         changed = FakeGraphClient([(
             [
-                self.message(isRead=True, subject="VPN access updated"),
+                {"id": "graph-message-1", "isRead": True, "subject": "VPN access updated"},
                 {"id": "graph-message-removed", "@removed": {"reason": "deleted"}},
             ],
             None,
@@ -109,15 +117,41 @@ class GraphSyncTests(unittest.TestCase):
         self.assertEqual(inserted, 0)
         self.assertTrue(delivery.is_read)
         self.assertEqual(delivery.subject, "VPN access updated")
+        self.assertEqual(delivery.received_at, self.received_at)
+        self.assertEqual(delivery.sender_address, "alex@example.com")
         self.assertEqual(delivery.status, "pending")
         self.assertEqual(self.session.scalar(select(func.count()).select_from(Delivery)), 1)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(AuditEvent)), 1)
+        self.assertEqual(changed.requested_message_details, [])
         self.assertEqual(changed.requested, [(
             "helpdesk@example.com",
             "inbox",
             "https://graph.microsoft.com/v1.0/delta?token=first",
             datetime(2026, 12, 1, tzinfo=timezone.utc),
         )])
+
+    def test_hydrates_new_delta_message_when_received_time_is_missing(self):
+        message_id = "graph-message-2"
+        client = FakeGraphClient(
+            [(
+                [{"id": message_id, "isRead": False}],
+                None,
+                "https://graph.microsoft.com/v1.0/delta?token=first",
+            )],
+            {message_id: self.message(id=message_id)},
+        )
+
+        inserted = sync_folder(self.session, client, self.cursor, now=self.now)
+
+        delivery = self.session.scalar(
+            select(Delivery).where(Delivery.provider_message_id == message_id)
+        )
+        self.assertEqual(inserted, 1)
+        self.assertEqual(delivery.received_at, self.received_at)
+        self.assertEqual(delivery.subject, "VPN access")
+        self.assertEqual(client.requested_message_details, [
+            ("helpdesk@example.com", message_id),
+        ])
 
     def test_duplicate_provider_ids_in_a_delta_page_create_one_delivery(self):
         client = FakeGraphClient([(
@@ -169,6 +203,97 @@ class GraphSyncTests(unittest.TestCase):
         self.assertNotIn("body", query["$select"][0])
         self.assertEqual(requests[0].get_header("Prefer"), 'IdType="ImmutableId", odata.maxpagesize=100')
         self.assertEqual(requests[0].get_header("Authorization"), "Bearer token")
+
+    def test_mailbox_access_test_reads_folder_and_delta_feed(self):
+        client = GraphClient(GraphSettings("tenant", "client", "secret", 60))
+        client._get_token = lambda: "token"
+        requested = []
+
+        def fake_read_json(request, retry):
+            requested.append(request.full_url)
+            if "/mailFolders/inbox" in request.full_url and "/messages/delta" not in request.full_url:
+                return {"id": "inbox", "displayName": "Inbox"}
+            return {"value": [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=test"}
+
+        client._read_json = fake_read_json
+
+        result = client.test_mailbox_access("helpdesk@example.com", "inbox")
+
+        self.assertTrue(result["messageReadAccess"])
+        self.assertEqual(result["folderId"], "inbox")
+        self.assertEqual(len(requested), 2)
+        self.assertIn("/mailFolders/inbox/messages/delta?", requested[1])
+
+    def test_skips_draft_message_without_received_date_time(self):
+        draft_id = "graph-draft-1"
+        client = FakeGraphClient(
+            [(
+                [{"id": draft_id, "subject": "Draft reply"}, self.message()],
+                None,
+                "https://graph.microsoft.com/v1.0/delta?token=first",
+            )],
+            {
+                draft_id: {
+                    "id": draft_id,
+                    "subject": "Draft reply",
+                    "receivedDateTime": None,
+                    "isDraft": True,
+                }
+            },
+        )
+
+        inserted = sync_folder(self.session, client, self.cursor, now=self.now)
+
+        self.assertEqual(inserted, 1)
+        self.assertEqual(self.mailbox.health_status, "healthy")
+        self.assertEqual(self.cursor.delta_link, "https://graph.microsoft.com/v1.0/delta?token=first")
+        self.assertEqual(self.session.scalar(select(func.count()).select_from(Delivery)), 1)
+
+    def test_falls_back_to_secondary_timestamp_or_sync_time_when_received_time_is_null(self):
+        sent_msg_id = "graph-sent-fallback"
+        no_ts_msg_id = "graph-sync-fallback"
+        sent_at = datetime(2026, 12, 17, 7, 30, tzinfo=timezone.utc)
+        client = FakeGraphClient(
+            [(
+                [
+                    {"id": sent_msg_id, "receivedDateTime": None},
+                    {"id": no_ts_msg_id, "receivedDateTime": None},
+                ],
+                None,
+                "https://graph.microsoft.com/v1.0/delta?token=first",
+            )],
+            {
+                sent_msg_id: {
+                    "id": sent_msg_id,
+                    "subject": "Fallback sent time",
+                    "from": {"emailAddress": {"name": None, "address": None}},
+                    "receivedDateTime": None,
+                    "sentDateTime": sent_at.isoformat(),
+                    "isRead": None,
+                },
+                no_ts_msg_id: {
+                    "id": no_ts_msg_id,
+                    "subject": "Fallback sync time",
+                    "receivedDateTime": None,
+                },
+            },
+        )
+
+        inserted = sync_folder(self.session, client, self.cursor, now=self.now)
+
+        self.assertEqual(inserted, 2)
+        self.assertEqual(self.mailbox.health_status, "healthy")
+        sent_delivery = self.session.scalar(
+            select(Delivery).where(Delivery.provider_message_id == sent_msg_id)
+        )
+        sync_delivery = self.session.scalar(
+            select(Delivery).where(Delivery.provider_message_id == no_ts_msg_id)
+        )
+        self.assertEqual(sent_delivery.received_at, sent_at)
+        self.assertEqual(sent_delivery.sender_name, "")
+        self.assertEqual(sent_delivery.sender_address, "")
+        self.assertFalse(sent_delivery.is_read)
+        self.assertEqual(sync_delivery.received_at, self.now)
 
 
 if __name__ == "__main__":

@@ -6,10 +6,10 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/sysnet_mail_monitor")
 
 from backend.app.database import Base
-from backend.app.models import AuditEvent, Delivery, Mailbox, OutboxEvent
+from backend.app.models import AlertSchedule, AuditEvent, Delivery, Mailbox, OutboxEvent
 from backend.app.workflow import WorkflowError, acknowledge_delivery, reopen_delivery
 
 
@@ -39,6 +39,8 @@ class DeliveryWorkflowTests(unittest.TestCase):
             received_at=now - timedelta(minutes=20),
             captured_at=now - timedelta(minutes=20),
             due_at=now - timedelta(minutes=5),
+            alert_due_at=now - timedelta(minutes=1),
+            alert_repeat_seconds=300,
             status="pending",
             version=3,
         ))
@@ -51,8 +53,22 @@ class DeliveryWorkflowTests(unittest.TestCase):
             received_at=now,
             captured_at=now,
             due_at=now + timedelta(minutes=15),
+            alert_due_at=now + timedelta(minutes=10),
+            alert_repeat_seconds=300,
             status="pending",
             version=1,
+        ))
+        self.session.commit()
+        self.session.add(AlertSchedule(
+            delivery_id="delivery-1",
+            reopen_cycle=0,
+            sequence=0,
+            due_at=now - timedelta(minutes=1),
+            status="pending",
+            attempts=0,
+            next_attempt_at=now - timedelta(minutes=1),
+            created_at=now,
+            updated_at=now,
         ))
         self.session.commit()
 
@@ -81,6 +97,10 @@ class DeliveryWorkflowTests(unittest.TestCase):
         self.assertEqual(audit.actor_id, "11111111-2222-3333-4444-555555555555")
         self.assertTrue(audit.event_data["breached"])
         self.assertEqual(outbox.event_type, audit.event_type)
+        self.assertEqual(
+            self.session.get(AlertSchedule, self.session.scalar(select(AlertSchedule.id))).status,
+            "cancelled",
+        )
 
     def test_duplicate_acknowledgement_does_not_replace_first_actor(self):
         original_time = datetime.now(timezone.utc)
@@ -140,6 +160,18 @@ class DeliveryWorkflowTests(unittest.TestCase):
             reopen_delivery(self.session, "delivery-1", 4, "Supervisor", "  ")
         self.assertEqual(raised.exception.status_code, 422)
 
+        self.session.add(AlertSchedule(
+            delivery_id="delivery-1",
+            reopen_cycle=0,
+            sequence=1,
+            due_at=original_due_at,
+            status="pending",
+            attempts=0,
+            next_attempt_at=original_due_at,
+            created_at=original_due_at,
+            updated_at=original_due_at,
+        ))
+        self.session.commit()
         reopened = reopen_delivery(
             self.session, "delivery-1", 4, "Supervisor", "Still requires follow-up"
         )
@@ -152,6 +184,16 @@ class DeliveryWorkflowTests(unittest.TestCase):
         ).all()
         self.assertEqual(events[-1].event_type, "mail.email.reopened")
         self.assertEqual(events[-1].reason, "Still requires follow-up")
+        old_repeat = self.session.scalar(select(AlertSchedule).where(
+            AlertSchedule.reopen_cycle == 0,
+            AlertSchedule.sequence == 1,
+        ))
+        new_alert = self.session.scalar(select(AlertSchedule).where(
+            AlertSchedule.reopen_cycle == 1,
+            AlertSchedule.sequence == 0,
+        ))
+        self.assertEqual(old_repeat.status, "cancelled")
+        self.assertEqual(new_alert.status, "pending")
 
 
 if __name__ == "__main__":

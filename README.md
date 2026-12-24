@@ -1,35 +1,124 @@
 # SYSNET ONE | Mail Monitoring Centre
 
-Monorepo with a React/Vite dashboard in `frontend/` and a Python API in `backend/` for a local Phase 1 workflow prototype. The UI presents mailbox metadata, a consolidated pending queue, explicit acknowledgement, supervisor reopen, audit history, and a read-only TV view.
+A full-stack mail-monitoring prototype for approved Microsoft 365 source mailboxes.
 
-See [the internal UAT deployment specification](docs/uat-demo-deployment-specification.md) for suggested datacenter sizing, network access, configuration, and deployment steps.
+- **Frontend:** React 19 + Vite 8 dashboard
+- **API:** FastAPI + SQLAlchemy
+- **Database:** PostgreSQL 16 (`mail_monitor` schema)
+- **Ingestion:** Independent Microsoft Graph delta-sync worker
+- **Authentication:** Microsoft Entra ID, or temporary local login for development
+
+The application tracks message metadata, mailbox health, acknowledgement SLA status, explicit portal acknowledgements, supervisor reopen actions, and immutable audit history. It does not store message bodies or attachments.
+
+> The repository is not production-ready. Production startup is intentionally disabled until Graph integration, mailbox authorization, and operational controls are completed.
+
+## What is implemented
+
+- Dashboard, mailbox, pending delivery, acknowledgement, reopen, and audit-history views
+- Full dashboard shell with zero-state setup guidance when no mailbox grants exist
+- Professional dashboard header, source-health status, accurate alerts, and mailbox filter/sort controls
+- Database-backed Settings and functional Mailbox Connector onboarding with Graph access testing
+- Microsoft Entra RS256 token validation and database-backed mailbox grants
+- Application RBAC with editable system/custom roles, feature permissions, and named-principal assignments
+- Five-level role hierarchy: Super Administrator, Administrator, Supervisor, Engineer, and Management TV
+- Temporary username/password login for local development only
+- Database-backed direct-user creation and login through Settings → Users
+- Redesigned local/Entra sign-in screen with password visibility and authentication status feedback
+- Secure forgot-password view with Microsoft recovery handoff and local-admin guidance
+- Explicit acknowledgement by a named user; Outlook activity or replies do not acknowledge a delivery
+- Per-mailbox Graph delta cursors with bounded initial sync and a PostgreSQL advisory lock
+- Metadata-only Graph ingestion (`id`, `subject`, `from`, `receivedDateTime`, `isRead`, and `webLink`)
+- Independent delivery records when the same message appears in multiple monitored mailboxes
+- Pagination, optimistic concurrency, acknowledgement idempotency, and audit events
+- Durable escalation schedules, acknowledgement cancellation, reopen cycles, and retryable provider dispatch
+- Empty database on a fresh migration; no synthetic messages or simulation controls
+
+## Repository layout
+
+```text
+backend/
+  app/
+    main.py             FastAPI routes and dashboard logic
+    auth.py             Entra and local authentication
+    authorization.py    Mailbox grant resolution
+    graph_sync.py       Microsoft Graph delta worker
+    database.py         SQLAlchemy/PostgreSQL setup
+    models.py           Database models
+    schemas.py          Request schemas
+    workflow.py         Acknowledgement and reopen workflow
+  alembic/             Database migrations
+  tests/               Backend unit tests
+frontend/
+  src/
+    App.jsx             Main dashboard application
+    api/               API client
+    auth/              Entra and local auth clients
+    components/        Dashboard views and controls
+docs/
+  uat-demo-deployment-specification.md
+```
+
+## Requirements
+
+- Python 3.11+
+- Node.js 20.19+ or 22.12+
+- PostgreSQL 16 (directly installed local server or a separately managed server)
+- Microsoft Entra tenant for shared or UAT environments
 
 ## Local development
 
-Requirements: Node.js 20.19+ (or 22.12+), Python 3.11+, and Docker Engine/Desktop for the local PostgreSQL container. A separately managed PostgreSQL server can be used instead of Docker.
+The API and frontend run separately. The API uses `backend/.env`; the frontend uses `frontend/.env`.
 
-In PowerShell, from the repository root, create the Python environment and install backend dependencies:
+### 1. Configure environment files
+
+From the repository root:
 
 ```powershell
 Copy-Item backend\.env.example backend\.env
 Copy-Item frontend\.env.example frontend\.env
-# Configure PostgreSQL in backend\.env. For temporary local login, set AUTH_MODE=local
-# and VITE_AUTH_MODE=local, then set the local credentials in backend\.env.
-docker compose --env-file backend\.env up -d postgres
+```
+
+Edit `backend/.env` with PostgreSQL settings. For temporary local login, set:
+
+```dotenv
+APP_ENV=development
+AUTH_MODE=local
+LOCAL_AUTH_USERNAME=local-dev
+LOCAL_AUTH_PASSWORD=REPLACE_WITH_PRIVATE_PASSWORD
+LOCAL_AUTH_SIGNING_KEY=REPLACE_WITH_RANDOM_VALUE_AT_LEAST_32_BYTES
+LOCAL_AUTH_DISPLAY_NAME=Local Development Operator
+```
+
+Generate a signing key with:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Set `VITE_AUTH_MODE=local` in `frontend/.env` for the local login mode. Restart both processes after changing environment files.
+
+### 2. Start PostgreSQL
+
+Start the local PostgreSQL 16 service using your operating system's service manager or pgAdmin.
+
+Create the database and role specified in `backend/.env`, or use an existing local PostgreSQL database. The default local URL is bound to `127.0.0.1` and is intended for development only.
+
+### 3. Install and start the API
+
+```powershell
 python -m venv backend\.venv
 backend\.venv\Scripts\Activate.ps1
 python -m pip install -r backend\requirements.txt
-```
-
-In the first terminal, start the API:
-
-```powershell
 Set-Location backend
 python -m alembic upgrade head
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --env-file .env
 ```
 
-In a second terminal, from the repository root, install frontend dependencies and start Vite:
+The API is available at `http://127.0.0.1:8000`; OpenAPI documentation is at `http://127.0.0.1:8000/docs`.
+
+### 4. Install and start the frontend
+
+In a second terminal:
 
 ```powershell
 Set-Location frontend
@@ -37,41 +126,163 @@ npm install
 npm run dev
 ```
 
-For approved Microsoft 365 mailboxes, copy `backend\.env.worker.example` to `backend\.env.worker`, set its private database URL and ingestion-app credentials, then start the independent sync worker from `backend\`:
+Vite serves the UI at `http://localhost:5173` and proxies `/api` requests to the API.
+
+## Authentication and authorization
+
+### Temporary local authentication
+
+Local auth is available only when `APP_ENV=development` and `AUTH_MODE=local`. It creates a short-lived signed token for the configured username. It:
+
+- Does not require an Entra tenant
+- Does not bypass mailbox grants
+- Must not be exposed to a shared network or used for UAT/production
+
+The local identity has no mailbox access until matching database grants are provisioned.
+
+### Microsoft Entra
+
+For shared environments, register separate single-tenant applications:
+
+1. **API app:** expose the delegated `access_as_user` scope.
+2. **SPA app:** configure the exact local/UAT redirect URI and delegated permission for the API scope.
+
+Backend settings:
+
+```dotenv
+AUTH_MODE=entra
+ENTRA_TENANT_ID=REPLACE_WITH_TENANT_UUID
+ENTRA_API_AUDIENCE=REPLACE_WITH_API_APP_CLIENT_ID
+ENTRA_API_SCOPE=access_as_user
+```
+
+Frontend build settings:
+
+```dotenv
+VITE_AUTH_MODE=entra
+VITE_ENTRA_TENANT_ID=REPLACE_WITH_TENANT_UUID
+VITE_ENTRA_CLIENT_ID=REPLACE_WITH_SPA_APP_CLIENT_ID
+VITE_ENTRA_API_SCOPE=api://REPLACE_WITH_API_APP_CLIENT_ID/access_as_user
+VITE_ENTRA_REDIRECT_URI=https://sysnet-mail-uat.example.internal
+```
+
+The API validates RS256 signatures, issuer, audience, tenant, token version, expiry, and delegated scope. It applies database-backed user/group grants to mailbox views and actions.
+
+Supported roles are `engineer`, `supervisor`, `admin`, and `management_tv`. Engineers can acknowledge; supervisors and admins can reopen. History is restricted to a supervisor/admin's full scope or an engineer's own actions.
+
+Group grants require group IDs in the signed API token's `groups` claim. Group-overage resolution is not implemented.
+
+## Microsoft Graph sync worker
+
+The worker is a separate process with its own environment file and Graph credentials:
 
 ```powershell
+Copy-Item backend\.env.worker.example backend\.env.worker
 Set-Location backend
 python -m app.graph_sync
 ```
 
-The worker loads only `.env.worker`, separate from the API's `.env`, and processes enabled rows in `mail_monitor.graph_sync_cursors`. Provision each mailbox and folder through the approved database onboarding process, including an explicit `initial_sync_from` timestamp and an approved acknowledgement SLA. The first delta sync is bounded to that timestamp; subsequent syncs resume from the opaque Graph delta link. Use a single worker instance (a PostgreSQL advisory lock prevents a second concurrent worker). Never place the ingestion secret in the API environment or frontend configuration.
+`backend/.env.worker` contains the worker's private PostgreSQL URL and:
 
-Vite proxies `/api` requests to the Python service. The interactive OpenAPI page is available at `http://127.0.0.1:8000/docs`. PostgreSQL runs locally through `docker-compose.yml`; `backend/.env` is ignored by Git. Run frontend checks from `frontend\` with `npm run lint` and `npm run build`; run backend unit tests from the repository root with `python -m unittest discover -s backend\tests` (the workflow tests use an isolated SQLite database).
+```dotenv
+GRAPH_TENANT_ID=REPLACE_WITH_TENANT_UUID
+GRAPH_CLIENT_ID=REPLACE_WITH_INGESTION_APP_CLIENT_ID
+GRAPH_CLIENT_SECRET=PROVIDE_FROM_SECRET_MANAGER
+GRAPH_POLL_INTERVAL_SECONDS=60
+```
 
-The API uses the PostgreSQL `mail_monitor` schema. Apply schema changes with Alembic before starting the API. The service no longer seeds or simulates messages; its database starts empty. Entra sign-in, API token validation, explicit acknowledgement/audit, and a configurable Graph delta-sync worker are implemented. Mailbox onboarding/grant provisioning, alert delivery, Exchange Application RBAC validation, and production operational controls remain outstanding.
+The worker:
 
-## Configuration and release boundary
+- Uses a separate confidential application credential
+- Requires PostgreSQL and refuses to run against SQLite
+- Uses a PostgreSQL advisory lock so only one worker instance advances cursors
+- Processes enabled rows in `mail_monitor.graph_sync_cursors`
+- Uses an explicit `initial_sync_from` timestamp for the first bounded delta
+- Stores opaque Graph delta links for subsequent syncs
+- Updates mailbox health and records per-cursor errors
+- Does not retrieve or store message bodies, attachments, or full headers
 
-The handover defines separate configured source mailboxes, independent message records per mailbox, and explicit acknowledgement by a named portal user. An Outlook reply does not acknowledge a delivery. The current backend models each delivery against its source mailbox and the UI retains the manual acknowledgement action.
+Provision each mailbox/folder and its initial timestamp through an approved database process. A first delta is limited by Microsoft Graph's 5,000-message filtered-delta cap; validate mailbox volume and the selected historical range before enabling it.
 
-### Temporary local development login
+Never put the ingestion secret in the API environment or any `VITE_` frontend variable.
 
-When an Entra tenant is not available, use the temporary local login only for development:
+## Database and migrations
 
-1. In `backend/.env`, set `APP_ENV=development` and `AUTH_MODE=local`. Set `LOCAL_AUTH_USERNAME`, `LOCAL_AUTH_PASSWORD`, and `LOCAL_AUTH_SIGNING_KEY`; use a private password and a random signing key of at least 32 bytes. Generate a key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
-2. In `frontend/.env`, set `VITE_AUTH_MODE=local`. Entra values are not needed in this mode.
-3. Restart the API and Vite after changing either environment file. Bind the API to `127.0.0.1` and do not expose this mode to other users or networks.
+The API uses PostgreSQL with the `mail_monitor` schema. Apply migrations before starting the API:
 
-The local login issues a short-lived signed token and maps the configured username to a stable local-only identity; it does not use or require an Entra tenant UUID. **Mailbox grants are still enforced**. The local identity has no mailbox access until matching grants exist, and this mode does not add mailbox data or provide an authorization bypass. The local auth endpoint refuses to run unless `APP_ENV=development`; use Entra for UAT and production.
+```powershell
+Set-Location backend
+python -m alembic upgrade head
+```
 
-### Microsoft Entra setup
+Migrations are not run automatically at application startup.
 
-Register two single-tenant applications in the organization's Entra tenant:
+SQLite is used only by isolated unit tests and optional one-off development. The Graph worker requires PostgreSQL.
 
-1. **API app:** expose a delegated API scope named `access_as_user`; set `ENTRA_API_AUDIENCE` to this API app's client ID (the expected `aud` claim) and grant the SPA delegated permission to the API scope.
-2. **SPA app:** add the local redirect URI `http://localhost:5173` and the internal UAT URL as Single-page application redirect URIs. Configure delegated permission for the API scope. Do not create a client secret for the SPA.
-3. Set `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`, and `ENTRA_API_SCOPE` in the protected backend environment. Set `VITE_ENTRA_TENANT_ID`, `VITE_ENTRA_CLIENT_ID`, `VITE_ENTRA_API_SCOPE`, and (if needed) `VITE_ENTRA_REDIRECT_URI` in `frontend/.env` before building. The `VITE_` values are public client configuration, not secrets.
+## API overview
 
-The API verifies RS256 signatures using the tenant's Microsoft OpenID signing keys and validates issuer, audience, tenant, token version, expiry, and delegated scope. It applies database-backed mailbox grants using the signed tenant/object ID and group IDs: each request is restricted to its permitted mailbox and actions. Engineer and supervisor access is mailbox-scoped; engineer history is limited to the engineer's own actions, while supervisors can view history in their assigned scope. Audit records retain the immutable Entra object ID. Group grants apply only when Entra includes the `groups` claim in the API access token; group-overage resolution is not implemented, so use direct-user grants until that is addressed. The grant migration is present, but grant provisioning/admin workflows remain outstanding; until grants are provisioned, the API denies mailbox data access. The ingestion worker uses a separate confidential application credential and stores only selected metadata, not message bodies or attachments. Configure it only after mailbox scope, initial-sync dates, and SLA policy are approved. Startup intentionally refuses `APP_ENV=production` until remaining mailbox authorization and operational controls are implemented.
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/api/v1/health/live` | Process liveness |
+| `GET` | `/api/v1/health/ready` | Database and source readiness |
+| `POST` | `/api/v1/auth/local/login` | Temporary local login |
+| `POST` | `/api/v1/auth/local/users` | Create a direct local user |
+| `GET` | `/api/v1/auth/local/users` | List direct local users |
+| `GET` | `/api/v1/dashboard` | Scoped dashboard summary |
+| `GET` | `/api/v1/mailboxes` | Scoped mailbox inventory |
+| `GET` | `/api/v1/mailboxes/{mailbox_id}` | Scoped mailbox details |
+| `GET` | `/api/v1/deliveries` | Pending/acknowledged delivery list |
+| `POST` | `/api/v1/deliveries/{delivery_id}/ack` | Explicit acknowledgement |
+| `POST` | `/api/v1/deliveries/{delivery_id}/reopen` | Supervisor/admin reopen |
+| `GET` | `/api/v1/history` | Scoped audit history |
+| `GET` | `/api/v1/settings` | Scoped application settings |
+| `PUT` | `/api/v1/settings` | Update application settings |
+| `GET` | `/api/v1/rbac/catalog` | Roles, feature permissions, and principals |
+| `POST` | `/api/v1/rbac/roles` | Create a custom role |
+| `PUT` | `/api/v1/rbac/roles/{role_id}/permissions` | Update role permissions |
+| `POST` | `/api/v1/rbac/principals` | Add a named principal |
+| `POST` | `/api/v1/rbac/principals/{principal_id}/roles` | Assign a role |
+| `GET` | `/api/v1/connectors/status` | Graph credential and mailbox status |
+| `PUT` | `/api/v1/connectors/credentials` | Save protected worker Graph credentials |
+| `POST` | `/api/v1/connectors/test` | Test Graph folder and delta access |
+| `POST` | `/api/v1/connectors/mailboxes` | Configure a monitored mailbox and folder |
 
-The Outlook action opens a provider `webLink` only when one is returned by the API. Otherwise it shows the exact mailbox, sender, subject, and received time for a manual Outlook search; opening or replying to a message never acknowledges it. A named engineer or supervisor must explicitly acknowledge in the portal after reviewing the original message. Message export is unavailable until a scoped, audited export endpoint is implemented. Email bodies and attachments are not stored.
+Protected routes require a bearer token. Mailbox data and actions are denied unless matching database grants exist.
+
+## Checks
+
+Frontend:
+
+```powershell
+Set-Location frontend
+npm run lint
+npm run build
+```
+
+Backend:
+
+```powershell
+python -m unittest discover -s backend\tests
+```
+
+The backend workflow tests use isolated SQLite databases.
+
+## Current boundaries
+
+- Mailbox onboarding, grant administration, and production operational controls are not implemented
+- Exchange Application RBAC and Graph permissions must be validated administratively
+- No approved Teams/email alert provider or scheduled dispatch process is configured
+- No audited export endpoint is implemented
+- `APP_ENV=production` deliberately prevents API startup
+- The 15-minute default acknowledgement SLA is not an approved policy
+- No scale, availability, recovery-time, or recovery-point targets have been benchmarked
+
+For internal UAT topology, sizing, network, configuration, and deployment guidance, see [the UAT deployment specification](docs/uat-demo-deployment-specification.md).
+
+## Start Backend
+python -m alembic upgrade head
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --env-file .env
+
+## Start Frontend
+cd frontend
+npm run dev

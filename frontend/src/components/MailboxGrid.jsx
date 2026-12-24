@@ -1,18 +1,48 @@
-import { AlertTriangle, Check, CircleAlert, Mail, Search, Unplug } from 'lucide-react'
+import { AlertTriangle, ArrowDownAZ, Check, CircleAlert, Mail, Search, SlidersHorizontal, Unplug } from 'lucide-react'
 import { useMemo, useState } from 'react'
 
-const categories = ['All', 'Helpdesk', 'Sales', 'Monitoring', 'Shared']
+const categories = ['All', 'Helpdesk', 'Website Sales', 'Critical Monitoring', 'Other Monitoring', 'Shared / General']
+const statusFilters = [
+  { value: 'all', label: 'All statuses' },
+  { value: 'overdue', label: 'Overdue' },
+  { value: 'pending', label: 'Pending' },
+  { value: 'healthy', label: 'Healthy' },
+  { value: 'offline', label: 'Unavailable' },
+]
 
 export default function MailboxGrid({ mailboxes, selectedId, onSelect }) {
   const [category, setCategory] = useState('All')
   const [attentionOnly, setAttentionOnly] = useState(false)
   const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [sort, setSort] = useState('risk')
 
-  const filtered = useMemo(() => mailboxes.filter((mailbox) =>
-    (category === 'All' || mailbox.category === category) &&
-    (!attentionOnly || mailbox.pendingCount > 0 || mailbox.healthStatus !== 'healthy') &&
-    `${mailbox.name} ${mailbox.email}`.toLowerCase().includes(search.toLowerCase()),
-  ), [mailboxes, category, attentionOnly, search])
+  const filtered = useMemo(() => {
+    const mailboxStatus = (mailbox) =>
+      mailbox.overdueCount ? 'overdue'
+        : mailbox.pendingCount ? 'pending'
+          : mailbox.healthStatus !== 'healthy' ? 'offline'
+            : 'healthy'
+    const visible = mailboxes.filter((mailbox) =>
+      (category === 'All' || mailbox.category === category) &&
+      (statusFilter === 'all' || mailboxStatus(mailbox) === statusFilter) &&
+      (!attentionOnly || mailbox.pendingCount > 0 || mailbox.healthStatus !== 'healthy') &&
+      `${mailbox.name} ${mailbox.email}`.toLowerCase().includes(search.toLowerCase()),
+    )
+    return [...visible].sort((left, right) => {
+      if (sort === 'name') return left.name.localeCompare(right.name)
+      if (sort === 'pending') return right.pendingCount - left.pendingCount || left.name.localeCompare(right.name)
+      if (sort === 'health') {
+        const leftHealthy = left.healthStatus === 'healthy'
+        const rightHealthy = right.healthStatus === 'healthy'
+        return Number(rightHealthy) - Number(leftHealthy) || left.name.localeCompare(right.name)
+      }
+      return (
+        (right.overdueCount > 0 ? 3 : right.pendingCount > 0 ? 2 : right.healthStatus !== 'healthy' ? 1 : 0) -
+        (left.overdueCount > 0 ? 3 : left.pendingCount > 0 ? 2 : left.healthStatus !== 'healthy' ? 1 : 0)
+      ) || right.overdueCount - left.overdueCount || right.pendingCount - left.pendingCount || left.name.localeCompare(right.name)
+    })
+  }, [mailboxes, category, statusFilter, attentionOnly, search, sort])
 
   return <section className="panel mailbox-panel">
     <div className="panel-heading mailbox-heading">
@@ -26,7 +56,11 @@ export default function MailboxGrid({ mailboxes, selectedId, onSelect }) {
           return <button key={name} className={`category-pill ${category === name ? 'selected' : ''}`} aria-pressed={category === name} onClick={() => setCategory(name)}>{name}<span>{count}</span></button>
         })}
       </div>
-      <label className="attention-toggle"><input type="checkbox" checked={attentionOnly} onChange={(event) => setAttentionOnly(event.target.checked)} /><span>Attention only</span></label>
+      <div className="mailbox-control-row">
+        <label className="attention-toggle"><input type="checkbox" checked={attentionOnly} onChange={(event) => setAttentionOnly(event.target.checked)} /><span>Attention only</span></label>
+        <label className="mailbox-control-select"><SlidersHorizontal size={13} /><span className="sr-only">Filter status</span><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>{statusFilters.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+        <label className="mailbox-control-select"><ArrowDownAZ size={13} /><span className="sr-only">Sort mailboxes</span><select value={sort} onChange={(event) => setSort(event.target.value)}><option value="risk">Sort: SLA risk</option><option value="name">Sort: Name</option><option value="pending">Sort: Pending</option><option value="health">Sort: Health</option></select></label>
+      </div>
     </div>
     <div className="mailbox-grid">
       {filtered.map((mailbox) => {

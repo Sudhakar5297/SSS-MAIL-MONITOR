@@ -1,5 +1,11 @@
-import { CheckCircle2, MailPlus, RotateCcw, Search } from 'lucide-react'
+import { CheckCircle2, Download, MailPlus, RotateCcw, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
+
+function csvSafeCell(value) {
+  const text = String(value ?? '')
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text
+  return `"${safe.replaceAll('"', '""')}"`
+}
 
 function eventLabel(eventType) {
   if (eventType === 'mail.email.received') return 'Received'
@@ -8,7 +14,7 @@ function eventLabel(eventType) {
   return eventType
 }
 
-export default function AuditHistoryView({ history, onReopen, mailboxPermissions = {} }) {
+export default function AuditHistoryView({ history, onReopen, mailboxPermissions = {}, canExport = false }) {
   const [query, setQuery] = useState('')
   const filtered = useMemo(() => history.filter((entry) => {
     const haystack = `${entry.subject} ${entry.actor} ${entry.mailboxName} ${entry.reason ?? ''} ${eventLabel(entry.eventType)}`.toLowerCase()
@@ -22,8 +28,29 @@ export default function AuditHistoryView({ history, onReopen, mailboxPermissions
     return latest
   }, [history])
 
+  const exportCsv = () => {
+    const header = ['Mailbox', 'Subject', 'Actor', 'Event', 'Occurred At', 'SLA Breached', 'Reason']
+    const rows = filtered.map((entry) => [
+      entry.mailboxName,
+      entry.subject,
+      entry.actor,
+      eventLabel(entry.eventType),
+      entry.occurredAt,
+      entry.breached ? 'Yes' : 'No',
+      entry.reason || '',
+    ])
+    const csv = [header, ...rows].map((row) => row.map(csvSafeCell).join(',')).join('\r\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `mail-monitor-audit-${new Date().toISOString().slice(0, 10)}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
   return <section className="panel history-panel">
-    <div className="panel-heading attention-heading"><div><h2>History &amp; audit</h2><p>Acknowledgements, supervisor reopen events, actors, timestamps, and reasons</p></div></div>
+    <div className="panel-heading attention-heading"><div><h2>History &amp; audit</h2><p>Acknowledgements, supervisor reopen events, actors, timestamps, and reasons</p></div>{canExport && <button className="export-button" type="button" onClick={exportCsv} disabled={filtered.length === 0}><Download size={14} /> Export CSV</button>}</div>
     <div className="history-toolbar"><label className="history-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search subject, mailbox, actor or reason" /></label><span>{filtered.length} audit {filtered.length === 1 ? 'event' : 'events'}</span></div>
     <div className="table-scroll"><table className="attention-table history-table"><thead><tr><th>Mailbox</th><th>Subject</th><th>Actor</th><th>Event</th><th>Occurred at</th><th>Reason / SLA</th><th><span className="sr-only">Action</span></th></tr></thead><tbody>
       {filtered.map((entry) => {

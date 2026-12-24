@@ -3,7 +3,15 @@ from dataclasses import dataclass, field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from .models import MailboxGrant
+from .models import (
+    Mailbox,
+    MailboxGrant,
+    RbacPermission,
+    RbacPrincipal,
+    RbacRole,
+    RbacRolePermission,
+    RbacUserRole,
+)
 
 
 @dataclass
@@ -63,6 +71,53 @@ class MailboxAccess:
         return bool(self.history_all_ids or self.history_own_ids)
 
 
+@dataclass
+class ApplicationAccess:
+    permission_keys: set[str] = field(default_factory=set)
+    role_keys: set[str] = field(default_factory=set)
+    highest_role_level: int = 0
+
+    def can(self, permission_key: str) -> bool:
+        return self.is_super_administrator or permission_key in self.permission_keys
+
+    @property
+    def is_super_administrator(self) -> bool:
+        return "super_administrator" in self.role_keys
+
+    def can_manage_role(self, target_level: int) -> bool:
+        if not self.can("rbac.manage"):
+            return False
+        if self.is_super_administrator:
+            return True
+        return self.highest_role_level > target_level
+
+
+def resolve_application_access(session: Session, user: dict) -> ApplicationAccess:
+    rows = session.execute(
+        select(RbacPermission.key, RbacRole.key, RbacRole.hierarchy_level)
+        .select_from(RbacPermission)
+        .join(RbacRolePermission, RbacRolePermission.permission_id == RbacPermission.id)
+        .join(RbacRole, RbacRole.id == RbacRolePermission.role_id)
+        .join(RbacUserRole, RbacUserRole.role_id == RbacRole.id)
+        .join(RbacPrincipal, RbacPrincipal.id == RbacUserRole.principal_id)
+        .where(
+            RbacPrincipal.tenant_id == user["tid"],
+            RbacPrincipal.principal_id == user["oid"],
+            RbacPrincipal.enabled.is_(True),
+            RbacRole.enabled.is_(True),
+            RbacPermission.enabled.is_(True),
+        )
+    ).all()
+    permission_keys = {row[0] for row in rows}
+    role_keys = {row[1] for row in rows}
+    highest_role_level = max((row[2] for row in rows), default=0)
+    return ApplicationAccess(
+        permission_keys=permission_keys,
+        role_keys=role_keys,
+        highest_role_level=highest_role_level,
+    )
+
+
 def resolve_mailbox_access(session: Session, user: dict) -> MailboxAccess:
     tenant_id = user["tid"]
     user_id = user["oid"]
@@ -108,4 +163,24 @@ def resolve_mailbox_access(session: Session, user: dict) -> MailboxAccess:
         permission["canExport"] |= grant.can_export
         permission["canConfigure"] |= grant.can_configure and grant.role == "admin"
 
+    return access
+
+
+def resolve_effective_mailbox_access(session: Session, user: dict) -> MailboxAccess:
+    app_access = resolve_application_access(session, user)
+    if not app_access.is_super_administrator:
+        return resolve_mailbox_access(session, user)
+
+    mailbox_ids = session.scalars(select(Mailbox.id)).all()
+    access = MailboxAccess()
+    for mailbox_id in mailbox_ids:
+        access.permissions[mailbox_id] = {
+            "canViewMail": True,
+            "canAcknowledge": True,
+            "canReopen": True,
+            "canExport": True,
+            "canConfigure": True,
+        }
+        access.roles[mailbox_id] = {"admin"}
+        access.aggregate_mailbox_ids.add(mailbox_id)
     return access

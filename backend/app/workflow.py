@@ -5,7 +5,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .models import AuditEvent, Delivery, OutboxEvent
+from .models import AlertSchedule, AuditEvent, Delivery, OutboxEvent
 
 
 class WorkflowError(Exception):
@@ -84,6 +84,18 @@ def record_deliveries_received(
                 "due_at": _aware(delivery.due_at).isoformat(),
             },
         )
+        if delivery.alert_due_at is not None:
+            session.add(AlertSchedule(
+                delivery_id=delivery.id,
+                reopen_cycle=delivery.reopen_cycle or 0,
+                sequence=0,
+                due_at=_aware(delivery.alert_due_at),
+                status="pending",
+                attempts=0,
+                next_attempt_at=_aware(delivery.alert_due_at),
+                created_at=captured_at,
+                updated_at=captured_at,
+            ))
     session.commit()
 
 
@@ -134,6 +146,14 @@ def acknowledge_delivery(
 
     delivery = session.get(Delivery, delivery_id)
     breached = occurred_at >= _aware(delivery.due_at)
+    session.execute(
+        update(AlertSchedule)
+        .where(
+            AlertSchedule.delivery_id == delivery_id,
+            AlertSchedule.status.in_(("pending", "retrying")),
+        )
+        .values(status="cancelled", updated_at=occurred_at)
+    )
     _add_event(
         session,
         delivery,
@@ -193,6 +213,27 @@ def reopen_delivery(
         raise WorkflowError(409, "version_conflict", "Only the current acknowledged version can be reopened.")
 
     delivery = session.get(Delivery, delivery_id)
+    session.execute(
+        update(AlertSchedule)
+        .where(
+            AlertSchedule.delivery_id == delivery_id,
+            AlertSchedule.status.in_(("pending", "retrying")),
+        )
+        .values(status="cancelled", updated_at=occurred_at)
+    )
+    alert_due_at = delivery.alert_due_at
+    if alert_due_at is not None:
+        session.add(AlertSchedule(
+            delivery_id=delivery.id,
+            reopen_cycle=delivery.reopen_cycle,
+            sequence=0,
+            due_at=_aware(alert_due_at),
+            status="pending",
+            attempts=0,
+            next_attempt_at=_aware(alert_due_at),
+            created_at=occurred_at,
+            updated_at=occurred_at,
+        ))
     _add_event(
         session,
         delivery,

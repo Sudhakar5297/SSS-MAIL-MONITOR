@@ -1,8 +1,7 @@
 import os
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, event
-from sqlalchemy import MetaData
+from sqlalchemy import MetaData, create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -11,24 +10,10 @@ if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL must be set to a PostgreSQL connection URL.")
 if DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+if not DATABASE_URL.startswith("postgresql+psycopg://"):
+    raise RuntimeError("DATABASE_URL must be a PostgreSQL connection URL (postgresql:// or postgresql+psycopg://).")
 
-engine_options = {"pool_pre_ping": True}
-
-if DATABASE_URL.startswith("sqlite"):
-    engine_options["connect_args"] = {"check_same_thread": False}
-    engine_options["execution_options"] = {
-        "schema_translate_map": {"mail_monitor": None},
-    }
-
-engine = create_engine(DATABASE_URL, **engine_options)
-
-
-if DATABASE_URL.startswith("sqlite"):
-    @event.listens_for(engine, "connect")
-    def enable_sqlite_foreign_keys(connection, _record):
-        cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 
 
 class Base(DeclarativeBase):

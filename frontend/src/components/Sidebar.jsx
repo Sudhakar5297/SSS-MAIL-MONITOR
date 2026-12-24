@@ -1,4 +1,4 @@
-import { Activity, Archive, LayoutDashboard, Mail, Monitor, Settings2 } from 'lucide-react'
+import { Activity, Archive, Cable, LayoutDashboard, Mail, Monitor, Settings, Settings2 } from 'lucide-react'
 
 const items = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -6,15 +6,20 @@ const items = [
   { id: 'mailboxes', label: 'Mailbox View', icon: Archive },
   { id: 'tv', label: 'TV Display', icon: Monitor },
   { id: 'history', label: 'History & Audit', icon: Activity },
+  { id: 'connector', label: 'Mailbox Connector', icon: Cable },
+  { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'admin', label: 'Administration', icon: Settings2 },
 ]
 
 export default function Sidebar({ activeView, onNavigate, pendingCount, overdueCount, connectedCount, totalMailboxes, sourceMode, permissions = {} }) {
   const fullyConnected = totalMailboxes > 0 && connectedCount === totalMailboxes
+  const hasAppSettings = Boolean(permissions.canViewSettings || permissions.canManageAccess)
   const visibleItems = items.filter(({ id }) =>
-    (!['dashboard', 'pending', 'mailboxes'].includes(id) || permissions.canViewMail || (id === 'dashboard' && permissions.canViewAggregate)) &&
+    (!['dashboard', 'pending', 'mailboxes'].includes(id) || permissions.canViewMail || (id === 'dashboard' && (permissions.canViewAggregate || hasAppSettings || permissions.canViewConnector))) &&
     (id !== 'tv' || permissions.canViewAggregate) &&
     (id !== 'admin' || permissions.canConfigure) &&
+    (id !== 'connector' || permissions.canViewConnector || permissions.canConfigure) &&
+    (id !== 'settings' || hasAppSettings || permissions.canConfigure) &&
     (id !== 'history' || permissions.canViewHistory),
   )
   return (
@@ -29,7 +34,7 @@ export default function Sidebar({ activeView, onNavigate, pendingCount, overdueC
         ))}
       </nav>
       <div className="sidebar-bottom">
-        <div className={`sidebar-health ${fullyConnected ? '' : 'health-warning'}`}><span className="health-icon"><Activity size={15} /></span><div><b>{fullyConnected ? 'All connectors healthy' : sourceMode === 'unconfigured' ? 'Connectors not configured' : 'Connector sync issue'}</b><span>{connectedCount} / {totalMailboxes} connected</span></div></div>
+        <div className={`sidebar-health ${fullyConnected ? '' : 'health-warning'}`}><span className="health-icon"><Activity size={15} /></span><div><b>{fullyConnected ? 'All sources healthy' : sourceMode === 'unconfigured' ? 'No live source' : 'Source attention'}</b><span>{connectedCount} / {totalMailboxes} healthy</span></div></div>
         <div className="sidebar-version">SYSNET ONE <span>·</span> Operations Console</div>
       </div>
     </aside>

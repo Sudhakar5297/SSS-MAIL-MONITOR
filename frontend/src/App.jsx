@@ -11,12 +11,60 @@ import AttentionTable from './components/AttentionTable.jsx'
 import TvDisplayView from './components/TvDisplayView.jsx'
 import AuditHistoryView from './components/AuditHistoryView.jsx'
 import SignInScreen from './components/SignInScreen.jsx'
-import { acknowledgeDelivery, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
+import ForgotPasswordScreen from './components/ForgotPasswordScreen.jsx'
+import SettingsView from './components/SettingsView.jsx'
+import MailboxConnectorView from './components/MailboxConnectorView.jsx'
+import { acknowledgeDelivery, ApiError, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
 import { apiTokenRequest, loginRequest } from './auth/entra.js'
-import { getLocalAccount, localAuthEnabled, signInLocal, signOutLocal } from './auth/local.js'
+import {
+  createFirstDirectAccount,
+  directAuthEnabled,
+  getDirectAccount,
+  getDirectBootstrapStatus,
+  signInDirect,
+  signOutDirect,
+} from './auth/direct.js'
+
+const ALLOWED_OUTLOOK_HOSTS = new Set([
+  'outlook.office.com',
+  'outlook.office365.com',
+  'outlook.live.com',
+  'outlook.cloud.microsoft',
+])
+
+const isSafeOutlookUrl = (rawUrl) => {
+  if (!rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'https:' && ALLOWED_OUTLOOK_HOSTS.has(parsed.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
 
 const initialClientTime = Date.now()
 const timestamp = (value) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
+const emptyDashboard = () => ({
+  serverTime: new Date().toISOString(),
+  reportTimezone: 'UTC',
+  sourceMode: 'unconfigured',
+  totalMailboxes: 0,
+  receivedToday: 0,
+  pendingCount: 0,
+  overdueCount: 0,
+  mailboxesPendingCount: 0,
+  connectedMailboxes: 0,
+  mailboxes: [],
+  permissions: {
+    canViewMail: true,
+    canViewAggregate: true,
+    canViewHistory: false,
+    canConfigure: false,
+    aggregateOnly: false,
+    mailboxes: {},
+  },
+})
 
 function AdminView({ mailboxes, connectedCount }) {
   const [query, setQuery] = useState('')
@@ -92,8 +140,13 @@ function MonitorApp({ account, onSignOut }) {
           : nextDashboard.mailboxes[0]?.id ?? '',
       )
       setDashboard(nextDashboard)
-      setEmails(deliveryPage.items)
-      setNextCursor(deliveryPage.nextCursor)
+      setEmails((current) => {
+        if (current.length <= 50) return deliveryPage.items
+        const refreshedIds = new Set(deliveryPage.items.map((item) => item.id))
+        const tail = current.filter((item) => !refreshedIds.has(item.id))
+        return [...deliveryPage.items, ...tail]
+      })
+      setNextCursor((current) => current ?? deliveryPage.nextCursor)
       setHistory(historyPage.items)
       const serverTime = Date.parse(nextDashboard.serverTime)
       serverOffset.current = serverTime - Date.now()
@@ -102,6 +155,17 @@ function MonitorApp({ account, onSignOut }) {
       setError('')
       return true
     } catch (requestError) {
+      if (requestError instanceof ApiError && requestError.code === 'mailbox_scope_required') {
+        setDashboard(emptyDashboard())
+        setEmails([])
+        setDetailEmails([])
+        setHistory([])
+        setNextCursor(null)
+        setSelectedId('')
+        setLastUpdated('')
+        setError('')
+        return false
+      }
       setError(requestError instanceof Error ? requestError.message : 'Unable to load monitor data.')
       return false
     } finally {
@@ -200,7 +264,7 @@ function MonitorApp({ account, onSignOut }) {
   }
 
   const openOutlook = (email) => {
-    if (email.outlookUrl) {
+    if (isSafeOutlookUrl(email.outlookUrl)) {
       window.open(email.outlookUrl, '_blank', 'noopener,noreferrer')
       return
     }
@@ -215,22 +279,36 @@ function MonitorApp({ account, onSignOut }) {
     dashboard: ['Operations dashboard', 'Mailbox acknowledgement status · server-polled every 5 seconds'],
     pending: ['Pending emails', 'Every unacknowledged delivery, ordered by SLA risk'],
     mailboxes: ['Mailbox view', 'Select a shared inbox to inspect its current status'],
+    settings: ['Settings', 'Application configuration and required controls'],
+    connector: ['Mailbox Connector', 'Microsoft 365 ingestion setup'],
   }
 
   return <div className="app-shell">
-    <Navbar lastUpdated={lastUpdated} overdueCount={dashboard?.overdueCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode ?? 'unavailable'} onRefresh={refresh} refreshing={refreshing} userName={account.name || account.username} userEmail={account.username} onSignOut={onSignOut} />
+    <Navbar lastUpdated={lastUpdated} overdueCount={dashboard?.overdueCount ?? 0} pendingCount={dashboard?.pendingCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode ?? 'unavailable'} onRefresh={refresh} refreshing={refreshing} userName={account.name || account.username} userEmail={account.username} onSignOut={onSignOut} />
     <div className="app-body">
       <Sidebar activeView={activeView} onNavigate={setActiveView} pendingCount={dashboard?.pendingCount ?? 0} overdueCount={dashboard?.overdueCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode} permissions={dashboard?.permissions} />
       <main className="main-content">
         <div className="main-inner">
           {error && <div className="api-error" role="alert"><b>Monitor API unavailable or stale</b><span>{error}</span><button onClick={refresh}>Retry</button></div>}
-          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} /> : activeView === 'admin' ? <AdminView mailboxes={dashboard.mailboxes} connectedCount={dashboard.connectedMailboxes} /> : dashboard.permissions?.aggregateOnly ? <>
+          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={directAuthEnabled} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} /> : activeView === 'admin' ? <AdminView mailboxes={dashboard.mailboxes} connectedCount={dashboard.connectedMailboxes} /> : dashboard.permissions?.aggregateOnly ? <>
             <div className="page-intro"><div><span className="eyebrow">MANAGEMENT VIEW</span><h1>Mailbox overview</h1><p>Aggregate status only. Message details and actions are not available to this account.</p></div></div><KpiStrip stats={stats} />
           </> : !dashboard.permissions?.canViewMail ? <>
-            <div className="page-intro"><div><span className="eyebrow">ACCESS SCOPE</span><h1>Mailbox access is not assigned</h1><p>Your account can configure monitor settings but has no message-view grants.</p></div></div>
+            <div className="page-intro">
+              <div>
+                <span className="eyebrow">ADMINISTRATOR WORKSPACE</span>
+                <h1>{dashboard.permissions?.canManageAccess || dashboard.permissions?.canViewConnector ? 'Ready to configure mailboxes' : 'Mailbox access is not assigned'}</h1>
+                <p>{dashboard.permissions?.canManageAccess || dashboard.permissions?.canViewConnector
+                  ? 'Your account has administrative access. Connect a Microsoft 365 mailbox or assign mailbox grants in Settings → Access to start monitoring.'
+                  : 'Your account has no mailbox-view grants yet. Ask your Super Administrator to assign access.'}</p>
+              </div>
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                {dashboard.permissions?.canViewConnector && <button className="export-button" type="button" onClick={() => setActiveView('connector')}>Open Mailbox Connector</button>}
+                {dashboard.permissions?.canManageAccess && <button className="export-button" type="button" onClick={() => setActiveView('settings')}>Manage Access &amp; Roles</button>}
+              </div>
+            </div>
+            <KpiStrip stats={stats} />
           </> : <>
-            <div className="page-intro"><div><span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'CONNECTOR SETUP REQUIRED' : dashboard.sourceMode === 'degraded' ? 'CONNECTOR DEGRADED' : 'LIVE API'}</span><h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1><p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p></div><div className="intro-time"><span className="health-state warning"><i /> {dashboard.sourceMode === 'unconfigured' ? 'Graph mailbox sync not configured' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}</span><b>{new Date(now).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · {dashboard.reportTimezone}</b></div></div>
-            {(dashboard.sourceMode !== 'live' || dashboard.connectedMailboxes !== dashboard.totalMailboxes) && <div className="demo-banner"><ShieldCheck size={15} /><span><b>{dashboard.sourceMode === 'unconfigured' ? 'Mailbox synchronization is not configured.' : 'Mailbox synchronization needs attention.'}</b> {dashboard.sourceMode === 'unconfigured' ? 'No live messages will appear until Microsoft Graph access is configured for the approved source mailboxes.' : 'One or more sources are not reporting a healthy Graph sync.'}</span></div>}
+            <div className="page-intro"><div><span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'NO LIVE SOURCE' : dashboard.sourceMode === 'degraded' ? 'SOURCE ATTENTION' : 'LIVE API'}</span><h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1><p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p></div><div className="intro-time"><span className={`health-state ${dashboard.sourceMode === 'live' ? 'healthy' : 'warning'}`}><i /> {dashboard.sourceMode === 'unconfigured' ? 'No live source available' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}</span><b>{new Date(now).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · {dashboard.reportTimezone}</b></div></div>
             <KpiStrip stats={stats} />
             {activeView === 'pending' ? <AttentionTable rows={emails} now={now} onAcknowledge={acknowledge} acknowledgingIds={acknowledgingIds} mailboxPermissions={mailboxPermissions} hasMore={Boolean(nextCursor)} onLoadMore={loadMore} title="All pending emails" subtitle="Unacknowledged deliveries · overdue emails are prioritized" /> : <>
               <div className={`workspace-split ${activeView === 'mailboxes' ? 'mailbox-view-split' : ''}`}>
@@ -240,7 +318,7 @@ function MonitorApp({ account, onSignOut }) {
               {activeView === 'dashboard' && <AttentionTable rows={emails} now={now} onAcknowledge={acknowledge} acknowledgingIds={acknowledgingIds} mailboxPermissions={mailboxPermissions} hasMore={Boolean(nextCursor)} onLoadMore={loadMore} />}
             </>}
           </>}
-          <footer className="app-footer"><span>© 2026 SYSNET ONE <i /> Mail Monitoring Centre</span><span><ShieldCheck size={13} /> {dashboard?.sourceMode === 'unconfigured' ? 'Graph mailbox synchronization not configured' : 'Authenticated monitor data'}</span></footer>
+          <footer className="app-footer"><span>© 2026 SYSNET ONE <i /> Mail Monitoring Centre</span><span><ShieldCheck size={13} /> {dashboard?.sourceMode === 'unconfigured' ? 'No live mailbox source' : 'Authenticated monitor data'}</span></footer>
         </div>
       </main>
     </div>
@@ -254,6 +332,7 @@ function EntraApp() {
   const isAuthenticated = useIsAuthenticated()
   const account = instance.getActiveAccount() ?? accounts[0]
   const [signInError, setSignInError] = useState('')
+  const [forgotPassword, setForgotPassword] = useState(false)
 
   useEffect(() => {
     if (account && instance.getActiveAccount() !== account) instance.setActiveAccount(account)
@@ -285,9 +364,17 @@ function EntraApp() {
     await instance.logoutRedirect({ account })
   }
 
+  if (forgotPassword) {
+    return <ForgotPasswordScreen
+      tenantId={import.meta.env.VITE_ENTRA_TENANT_ID}
+      onBack={() => setForgotPassword(false)}
+    />
+  }
+
   if (!isAuthenticated || !account) {
     return <SignInScreen
       onSignIn={signIn}
+      onForgotPassword={() => setForgotPassword(true)}
       busy={inProgress !== InteractionStatus.None}
       error={signInError}
     />
@@ -296,36 +383,79 @@ function EntraApp() {
   return <MonitorApp account={account} onSignOut={signOut} />
 }
 
-function LocalAuthApp() {
-  const [account, setAccount] = useState(getLocalAccount)
+function DirectAuthApp() {
+  const [account, setAccount] = useState(getDirectAccount)
   const [signInError, setSignInError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [bootstrapRequired, setBootstrapRequired] = useState(false)
+  const [bootstrapChecked, setBootstrapChecked] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    getDirectBootstrapStatus()
+      .then((status) => {
+        if (active) setBootstrapRequired(!status.hasUsers)
+      })
+      .catch((error) => {
+        if (active) setSignInError(error instanceof Error ? error.message : 'Unable to check direct-account setup.')
+      })
+      .finally(() => {
+        if (active) setBootstrapChecked(true)
+      })
+    return () => { active = false }
+  }, [])
+  const [forgotPassword, setForgotPassword] = useState(false)
 
   const signIn = async (username, password) => {
     setSignInError('')
     setBusy(true)
     try {
-      setAccount(await signInLocal(username, password))
+      setAccount(await signInDirect(username, password))
     } catch (error) {
-      setSignInError(error instanceof Error ? error.message : 'Local sign-in failed.')
+      setSignInError(error instanceof Error ? error.message : 'Direct sign-in failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const createFirstAccount = async (username, password, displayName) => {
+    setSignInError('')
+    setBusy(true)
+    try {
+      setAccount(await createFirstDirectAccount(username, password, displayName))
+      setBootstrapRequired(false)
+    } catch (error) {
+      setSignInError(error instanceof Error ? error.message : 'First account creation failed.')
     } finally {
       setBusy(false)
     }
   }
 
   const signOut = () => {
-    signOutLocal()
+    signOutDirect()
     setAccount(null)
   }
 
+  if (forgotPassword) {
+    return <ForgotPasswordScreen directMode onBack={() => setForgotPassword(false)} />
+  }
+
   if (!account) {
-    return <SignInScreen localMode onLocalSignIn={signIn} busy={busy} error={signInError} />
+    return <SignInScreen
+      directMode
+      onLocalSignIn={signIn}
+      onCreateFirstDirectAccount={createFirstAccount}
+      bootstrapRequired={bootstrapRequired && bootstrapChecked}
+      onForgotPassword={() => setForgotPassword(true)}
+      busy={busy}
+      error={signInError}
+    />
   }
   return <MonitorApp account={account} onSignOut={signOut} />
 }
 
 function App() {
-  return localAuthEnabled ? <LocalAuthApp /> : <EntraApp />
+  return directAuthEnabled ? <DirectAuthApp /> : <EntraApp />
 }
 
 export default App

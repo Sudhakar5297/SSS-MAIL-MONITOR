@@ -103,23 +103,25 @@ class EntraAuthenticationTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 401)
 
 
-class LocalAuthenticationTests(unittest.TestCase):
+class DirectAuthenticationTests(unittest.TestCase):
     def setUp(self):
         self.environment = patch.dict(os.environ, {
             "APP_ENV": "development",
-            "AUTH_MODE": "local",
-            "LOCAL_AUTH_USERNAME": "local.operator",
-            "LOCAL_AUTH_PASSWORD": "safe-local-password",
-            "LOCAL_AUTH_SIGNING_KEY": "a-local-development-signing-key-with-at-least-32-bytes",
-            "LOCAL_AUTH_DISPLAY_NAME": "Local Operator",
+            "AUTH_MODE": "direct",
+            "DIRECT_AUTH_SIGNING_KEY": "a-local-development-signing-key-with-at-least-32-bytes",
         })
         self.environment.start()
 
     def tearDown(self):
         self.environment.stop()
 
-    def test_local_credentials_issue_a_verified_token(self):
-        response = auth.issue_local_access_token("Local.Operator", "safe-local-password")
+    def test_direct_credentials_issue_a_verified_token(self):
+        user_id = str(auth.uuid5(auth.NAMESPACE_URL, "sysnet-mail-monitor-local:local.operator"))
+        response = auth.issue_local_access_token_for_identity(
+            "local.operator",
+            "Local Operator",
+            user_id,
+        )
         user = auth.get_current_user(f"Bearer {response['accessToken']}")
 
         self.assertEqual(user["preferred_username"], "local.operator")
@@ -128,14 +130,18 @@ class LocalAuthenticationTests(unittest.TestCase):
         self.assertEqual(user["groups"], [])
         self.assertEqual(response["user"]["id"], user["oid"])
 
-    def test_rejects_invalid_local_credentials(self):
-        with self.assertRaises(HTTPException) as raised:
-            auth.issue_local_access_token("local.operator", "incorrect")
+    def test_password_hashing_and_verification(self):
+        salt, password_hash = auth.hash_local_password("safe-local-password")
+        self.assertTrue(auth.verify_local_password("safe-local-password", salt, password_hash))
+        self.assertFalse(auth.verify_local_password("incorrect", salt, password_hash))
 
-        self.assertEqual(raised.exception.status_code, 401)
-
-    def test_rejects_tampered_local_access_token(self):
-        response = auth.issue_local_access_token("local.operator", "safe-local-password")
+    def test_rejects_tampered_direct_access_token(self):
+        user_id = str(auth.uuid5(auth.NAMESPACE_URL, "sysnet-mail-monitor-local:local.operator"))
+        response = auth.issue_local_access_token_for_identity(
+            "local.operator",
+            "Local Operator",
+            user_id,
+        )
         token = response["accessToken"]
         tampered_token = f"{token[:-1]}{'A' if token[-1] != 'A' else 'B'}"
 
@@ -144,15 +150,15 @@ class LocalAuthenticationTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 401)
 
-    def test_local_auth_is_rejected_outside_development(self):
+    def test_direct_auth_is_rejected_outside_development(self):
         with patch.dict(os.environ, {"APP_ENV": "production"}):
             with self.assertRaises(RuntimeError):
                 auth.get_auth_mode()
 
-    def test_local_auth_requires_a_long_signing_key(self):
-        with patch.dict(os.environ, {"LOCAL_AUTH_SIGNING_KEY": "too-short"}):
+    def test_direct_auth_requires_a_long_signing_key(self):
+        with patch.dict(os.environ, {"DIRECT_AUTH_SIGNING_KEY": "too-short"}):
             with self.assertRaises(RuntimeError):
-                auth.get_local_auth_settings()
+                auth.get_direct_auth_settings()
 
 
 if __name__ == "__main__":

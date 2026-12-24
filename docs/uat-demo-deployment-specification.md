@@ -81,11 +81,11 @@ These are planning estimates, not measured capacity requirements. The prototype 
 
 PostgreSQL is the project runtime database. The mail-monitor tables live in the `mail_monitor` schema within one database, consistent with the handover's modular-monolith direction.
 
-- Use the organization's managed PostgreSQL service for shared UAT where available. For local development, `docker-compose.yml` provides PostgreSQL 16 bound to loopback.
+- Use the organization's managed PostgreSQL service for shared UAT where available. For local development, install PostgreSQL 16 directly and bind it to loopback.
 - Allow port 5432 only from the API host or local development machine. Keep database credentials in the organization's secret manager for shared environments.
 - Apply schema changes with Alembic (`python -m alembic upgrade head`) before starting/upgrading the API. Migrations are not run automatically during application startup.
-- The identity applying migrations needs permission to create/own the `mail_monitor` schema and tables. For shared UAT, give the runtime API identity only the database/schema privileges it needs; local Compose uses one development role for convenience.
-- Keep the database on a persistent volume and verify backup/restore. Do not treat the local Compose volume as a backup.
+- The identity applying migrations needs permission to create/own the `mail_monitor` schema and tables. For shared UAT, give the runtime API identity only the database/schema privileges it needs; local development uses one development role for convenience.
+- Keep the database on a persistent local disk or managed storage and verify backup/restore.
 - A starting point for a separate UAT database VM is 2 vCPU, 4 GB RAM, and 40 GB SSD, subject to local PostgreSQL standards.
 - SQLite is retained only for isolated unit tests and optional one-off local development; it is not the shared UAT database.
 
@@ -190,13 +190,9 @@ Deploy the contents of `frontend/dist/` to the reverse proxy's static web root. 
 
 ### 5.2 Install the backend
 
-Provision the PostgreSQL database and a dedicated database role first. For local development, copy `backend/.env.example` to `backend/.env`, set a local password, then start PostgreSQL from the repository root:
+Provision the PostgreSQL database and a dedicated database role first. For local development, copy `backend/.env.example` to `backend/.env`, set a local password, and start the directly installed PostgreSQL service.
 
-```bash
-docker compose --env-file backend/.env up -d postgres
-```
-
-For shared UAT, use the datacenter PostgreSQL service instead of local Compose. Copy the `backend/` source to the application VM, create a dedicated unprivileged service account, and install packages in a virtual environment:
+For shared UAT, use the datacenter PostgreSQL service. Copy the `backend/` source to the application VM, create a dedicated unprivileged service account, and install packages in a virtual environment:
 
 ```bash
 cd /opt/sysnet-mail-monitor/backend

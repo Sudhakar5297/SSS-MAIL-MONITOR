@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -22,6 +23,9 @@ from .workflow import record_deliveries_received
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
 GRAPH_SELECT = "id,subject,from,receivedDateTime,isRead,webLink"
+GRAPH_MESSAGE_SELECT = (
+    f"{GRAPH_SELECT},sentDateTime,createdDateTime,lastModifiedDateTime,isDraft"
+)
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 LOGGER = logging.getLogger("mail_monitor.graph_sync")
 
@@ -82,6 +86,11 @@ class GraphClient:
                 if retry and attempt + 1 < attempts:
                     time.sleep(2 ** attempt)
                     continue
+                LOGGER.warning(
+                    "Microsoft Graph connection error for %s: %r",
+                    request.full_url.split("?")[0],
+                    error,
+                )
                 raise GraphSyncError("Microsoft Graph could not be reached.") from error
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise GraphSyncError("Microsoft Graph returned invalid JSON.") from error
@@ -104,7 +113,7 @@ class GraphClient:
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
         })
-        payload = self._read_json(request, retry=False)
+        payload = self._read_json(request, retry=True)
         token = payload.get("access_token")
         expires_in = payload.get("expires_in")
         if not isinstance(token, str) or not token or not isinstance(expires_in, (int, float)):
@@ -173,6 +182,52 @@ class GraphClient:
                 raise GraphSyncError("Microsoft Graph delta response did not include a continuation link.")
             return
 
+    def get_message(self, mailbox_email: str, provider_message_id: str) -> dict:
+        mailbox = quote(mailbox_email, safe="")
+        message_id = quote(provider_message_id, safe="")
+        query = urlencode({"$select": GRAPH_MESSAGE_SELECT})
+        url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}?{query}"
+        self._validate_graph_url(url)
+        request = Request(url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "application/json",
+            "Prefer": 'IdType="ImmutableId"',
+        })
+        return self._read_json(request, retry=True)
+
+    def test_mailbox_access(self, mailbox_email: str, folder_id: str) -> dict:
+        mailbox = quote(mailbox_email, safe="")
+        folder = quote(folder_id, safe="")
+        url = f"{GRAPH_ROOT}/users/{mailbox}/mailFolders/{folder}"
+        self._validate_graph_url(url)
+        request = Request(url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "application/json",
+            "Prefer": 'IdType="ImmutableId"',
+        })
+        folder_payload = self._read_json(request, retry=True)
+        if not isinstance(folder_payload, dict) or not isinstance(folder_payload.get("id"), str):
+            raise GraphSyncError("Microsoft Graph did not return a valid folder.")
+
+        delta_url = (
+            f"{GRAPH_ROOT}/users/{mailbox}/mailFolders/{folder}/messages/delta"
+            "?$select=id&$top=1"
+        )
+        self._validate_graph_url(delta_url)
+        delta_request = Request(delta_url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "application/json",
+            "Prefer": 'IdType="ImmutableId", odata.maxpagesize=1',
+        })
+        delta_payload = self._read_json(delta_request, retry=True)
+        if not isinstance(delta_payload.get("value"), list):
+            raise GraphSyncError("Microsoft Graph did not return a valid delta response.")
+        return {
+            "folderId": folder_payload.get("id"),
+            "folderName": folder_payload.get("displayName") or folder_id,
+            "messageReadAccess": True,
+        }
+
 
 def _parse_received_at(value) -> datetime:
     if not isinstance(value, str):
@@ -186,25 +241,67 @@ def _parse_received_at(value) -> datetime:
     return received_at.astimezone(timezone.utc)
 
 
-def _message_metadata(message: dict) -> dict:
+def _resolve_received_at(message: dict, fallback_now: datetime | None = None) -> datetime:
+    for field in ("receivedDateTime", "sentDateTime", "createdDateTime", "lastModifiedDateTime"):
+        value = message.get(field)
+        if value is None:
+            continue
+        try:
+            return _parse_received_at(value)
+        except GraphSyncError:
+            continue
+    if fallback_now is not None:
+        resolved = fallback_now if fallback_now.tzinfo is not None else fallback_now.replace(tzinfo=timezone.utc)
+        LOGGER.warning(
+            "Graph message %s has no valid timestamp; falling back to sync time.",
+            message.get("id"),
+        )
+        return resolved.astimezone(timezone.utc)
+    raise GraphSyncError("A Graph message has no valid receivedDateTime.")
+
+
+def _message_provider_id(message: dict) -> str:
     provider_id = message.get("id")
     if not isinstance(provider_id, str) or not provider_id or len(provider_id) > 512:
         raise GraphSyncError("A Graph message has an invalid provider message ID.")
-    subject = message.get("subject", "")
+    return provider_id
+
+
+def _message_metadata(
+    message: dict,
+    existing: Delivery | None = None,
+    fallback_now: datetime | None = None,
+) -> dict:
+    provider_id = _message_provider_id(message)
+    if existing is not None and provider_id != existing.provider_message_id:
+        raise GraphSyncError("Microsoft Graph returned a different message during metadata lookup.")
+    subject = message.get("subject", existing.subject if existing else "")
+    if subject is None:
+        subject = ""
     if not isinstance(subject, str) or len(subject) > 998:
         raise GraphSyncError("A Graph message has an invalid subject.")
-    sender = message.get("from") or {}
-    email_address = sender.get("emailAddress") or {} if isinstance(sender, dict) else {}
-    sender_name = email_address.get("name", "")
-    sender_address = email_address.get("address", "")
+    if "from" in message:
+        sender = message.get("from") or {}
+        email_address = sender.get("emailAddress") or {} if isinstance(sender, dict) else {}
+        sender_name = email_address.get("name")
+        if sender_name is None:
+            sender_name = ""
+        sender_address = email_address.get("address")
+        if sender_address is None:
+            sender_address = ""
+    else:
+        sender_name = existing.sender_name if existing else ""
+        sender_address = existing.sender_address if existing else ""
     if not isinstance(sender_name, str) or len(sender_name) > 200:
         raise GraphSyncError("A Graph message has an invalid sender name.")
     if not isinstance(sender_address, str) or len(sender_address) > 254:
         raise GraphSyncError("A Graph message has an invalid sender address.")
-    outlook_url = message.get("webLink")
+    outlook_url = message.get("webLink", existing.outlook_url if existing else None)
     if outlook_url is not None and (not isinstance(outlook_url, str) or len(outlook_url) > 2048):
         raise GraphSyncError("A Graph message has an invalid Outlook link.")
-    is_read = message.get("isRead", False)
+    is_read = message.get("isRead", existing.is_read if existing else False)
+    if is_read is None:
+        is_read = existing.is_read if existing else False
     if not isinstance(is_read, bool):
         raise GraphSyncError("A Graph message has an invalid read state.")
     return {
@@ -212,10 +309,20 @@ def _message_metadata(message: dict) -> dict:
         "subject": subject,
         "sender_name": sender_name,
         "sender_address": sender_address,
-        "received_at": _parse_received_at(message.get("receivedDateTime")),
+        "received_at": existing.received_at if existing else _resolve_received_at(
+            message, fallback_now=fallback_now
+        ),
         "is_read": is_read,
         "outlook_url": outlook_url,
     }
+
+
+def _update_delivery_metadata(delivery: Delivery, metadata: dict) -> None:
+    delivery.subject = metadata["subject"]
+    delivery.sender_name = metadata["sender_name"]
+    delivery.sender_address = metadata["sender_address"]
+    delivery.is_read = metadata["is_read"]
+    delivery.outlook_url = metadata["outlook_url"]
 
 
 def sync_folder(
@@ -236,28 +343,39 @@ def sync_folder(
         for message in messages:
             if "@removed" in message:
                 continue
-            metadata = _message_metadata(message)
-            provider_id = metadata["provider_message_id"]
+            provider_id = _message_provider_id(message)
             if provider_id in added_by_provider_id:
                 delivery = added_by_provider_id[provider_id]
-                delivery.subject = metadata["subject"]
-                delivery.sender_name = metadata["sender_name"]
-                delivery.sender_address = metadata["sender_address"]
-                delivery.is_read = metadata["is_read"]
-                delivery.outlook_url = metadata["outlook_url"]
+                _update_delivery_metadata(
+                    delivery,
+                    _message_metadata(message, existing=delivery),
+                )
                 continue
             existing = session.scalar(select(Delivery).where(
                 Delivery.mailbox_id == mailbox.id,
                 Delivery.provider_message_id == provider_id,
             ))
             if existing:
-                existing.is_read = metadata["is_read"]
-                existing.subject = metadata["subject"]
-                existing.sender_name = metadata["sender_name"]
-                existing.sender_address = metadata["sender_address"]
-                existing.outlook_url = metadata["outlook_url"]
+                _update_delivery_metadata(
+                    existing,
+                    _message_metadata(message, existing=existing),
+                )
                 continue
 
+            if message.get("isDraft") is True:
+                continue
+
+            try:
+                _parse_received_at(message.get("receivedDateTime"))
+            except GraphSyncError:
+                message = graph_client.get_message(mailbox.email, provider_id)
+                if _message_provider_id(message) != provider_id:
+                    raise GraphSyncError(
+                        "Microsoft Graph returned a different message during metadata lookup."
+                    )
+                if message.get("isDraft") is True:
+                    continue
+            metadata = _message_metadata(message, fallback_now=synced_at)
             received_at = metadata.pop("received_at")
             delivery = Delivery(
                 id=str(uuid4()),
@@ -265,6 +383,8 @@ def sync_folder(
                 received_at=received_at,
                 captured_at=synced_at,
                 due_at=received_at + timedelta(seconds=mailbox.ack_sla_seconds),
+                alert_due_at=received_at + timedelta(seconds=mailbox.supervisor_alert_seconds),
+                alert_repeat_seconds=mailbox.alert_repeat_seconds,
                 status="pending",
                 version=1,
                 reopen_cycle=0,
@@ -337,9 +457,11 @@ def run_sync_cycle(graph_client: GraphClient) -> None:
                 )
 
 
-def run_worker() -> None:
-    settings = GraphSettings.from_env()
-    graph_client = GraphClient(settings)
+def run_worker(
+    stop_event: threading.Event | None = None,
+    raise_on_lock_conflict: bool = True,
+    settings_loader=None,
+) -> None:
     if engine.dialect.name != "postgresql":
         raise RuntimeError("The Microsoft Graph worker requires PostgreSQL.")
     lock_connection = engine.connect()
@@ -349,12 +471,37 @@ def run_worker() -> None:
     ).scalar()
     if not acquired:
         lock_connection.close()
-        raise RuntimeError("Another Microsoft Graph sync worker is already running.")
+        if raise_on_lock_conflict:
+            raise RuntimeError("Another Microsoft Graph sync worker is already running.")
+        LOGGER.info("Another Microsoft Graph sync worker is already running; skipping embedded worker.")
+        return
     LOGGER.info("Microsoft Graph sync worker started.")
+    graph_client: GraphClient | None = None
+    active_signature: tuple[str, str, str, int] | None = None
     try:
-        while True:
-            run_sync_cycle(graph_client)
-            time.sleep(settings.interval_seconds)
+        while not (stop_event and stop_event.is_set()):
+            settings = settings_loader() if settings_loader is not None else GraphSettings.from_env()
+            if settings is None:
+                wait_seconds = 30
+            else:
+                signature = (
+                    settings.tenant_id,
+                    settings.client_id,
+                    settings.client_secret,
+                    settings.interval_seconds,
+                )
+                if graph_client is None or signature != active_signature:
+                    graph_client = GraphClient(settings)
+                    active_signature = signature
+                try:
+                    run_sync_cycle(graph_client)
+                except Exception:
+                    LOGGER.exception("Unexpected error during Microsoft Graph sync cycle.")
+                wait_seconds = settings.interval_seconds
+            if stop_event is not None:
+                stop_event.wait(wait_seconds)
+            else:
+                time.sleep(wait_seconds)
     finally:
         lock_connection.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (lock_key,))
         lock_connection.close()

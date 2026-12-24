@@ -6,11 +6,11 @@ import './index.css'
 import App from './App.jsx'
 import SignInScreen from './components/SignInScreen.jsx'
 import { entraReady, msalConfig, setMsalInstance } from './auth/entra.js'
-import { localAuthEnabled } from './auth/local.js'
+import { directAuthEnabled } from './auth/direct.js'
 
 const root = createRoot(document.getElementById('root'))
 
-if (localAuthEnabled) {
+if (directAuthEnabled) {
   root.render(
     <StrictMode>
       <App />

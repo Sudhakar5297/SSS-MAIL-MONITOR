@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import hashlib
 import hmac
 import os
+import secrets
 from typing import Annotated
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -33,38 +35,28 @@ class EntraSettings:
 
 
 @dataclass(frozen=True)
-class LocalAuthSettings:
-    username: str
-    password: str
+class DirectAuthSettings:
     signing_key: str
-    display_name: str
 
 
 def get_auth_mode() -> str:
     mode = os.getenv("AUTH_MODE", "entra").strip().lower()
-    if mode not in {"entra", "local"}:
-        raise RuntimeError("AUTH_MODE must be 'entra' or 'local'.")
-    if mode == "local" and os.getenv("APP_ENV", "development").strip().lower() != "development":
-        raise RuntimeError("Local authentication is only available when APP_ENV=development.")
+    if mode not in {"entra", "direct"}:
+        raise RuntimeError("AUTH_MODE must be 'entra' or 'direct'.")
+    if mode == "direct" and os.getenv("APP_ENV", "development").strip().lower() != "development":
+        raise RuntimeError("Direct authentication is only available when APP_ENV=development.")
     return mode
 
 
-def get_local_auth_settings() -> LocalAuthSettings:
-    if get_auth_mode() != "local":
-        raise RuntimeError("Local authentication is not enabled.")
-    username = os.getenv("LOCAL_AUTH_USERNAME", "").strip()
-    password = os.getenv("LOCAL_AUTH_PASSWORD", "")
-    signing_key = os.getenv("LOCAL_AUTH_SIGNING_KEY", "")
-    display_name = os.getenv("LOCAL_AUTH_DISPLAY_NAME", "Local Development Operator").strip()
-    if not username or not password or not signing_key:
-        raise RuntimeError(
-            "LOCAL_AUTH_USERNAME, LOCAL_AUTH_PASSWORD, and LOCAL_AUTH_SIGNING_KEY are required in local auth mode."
-        )
+def get_direct_auth_settings() -> DirectAuthSettings:
+    if get_auth_mode() != "direct":
+        raise RuntimeError("Direct authentication is not enabled.")
+    signing_key = os.getenv("DIRECT_AUTH_SIGNING_KEY", "")
+    if not signing_key:
+        raise RuntimeError("DIRECT_AUTH_SIGNING_KEY is required in direct auth mode.")
     if len(signing_key.encode("utf-8")) < 32:
-        raise RuntimeError("LOCAL_AUTH_SIGNING_KEY must be at least 32 bytes.")
-    if not display_name:
-        raise RuntimeError("LOCAL_AUTH_DISPLAY_NAME cannot be empty.")
-    return LocalAuthSettings(username, password, signing_key, display_name)
+        raise RuntimeError("DIRECT_AUTH_SIGNING_KEY must be at least 32 bytes.")
+    return DirectAuthSettings(signing_key)
 
 
 def get_entra_settings() -> EntraSettings | None:
@@ -102,14 +94,16 @@ def _unauthorized(detail: str = "A valid Microsoft Entra access token is require
 
 
 def issue_local_access_token(username: str, password: str) -> dict:
-    settings = get_local_auth_settings()
-    if not hmac.compare_digest(username.strip().casefold(), settings.username.casefold()) or not hmac.compare_digest(
-        password, settings.password
-    ):
-        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    raise RuntimeError("Environment-backed local login has been removed.")
 
+
+def issue_local_access_token_for_identity(
+    username: str,
+    display_name: str,
+    user_id: str,
+) -> dict:
+    settings = get_direct_auth_settings()
     now = datetime.now(timezone.utc)
-    user_id = str(uuid5(NAMESPACE_URL, f"sysnet-mail-monitor-local:{settings.username.casefold()}"))
     claims = {
         "iss": LOCAL_TOKEN_ISSUER,
         "aud": LOCAL_TOKEN_AUDIENCE,
@@ -123,8 +117,8 @@ def issue_local_access_token(username: str, password: str) -> dict:
         "scp": "access_as_user",
         "groups": [],
         "auth_mode": "local",
-        "preferred_username": settings.username,
-        "name": settings.display_name,
+        "preferred_username": username,
+        "name": display_name,
     }
     return {
         "accessToken": jwt.encode(claims, settings.signing_key, algorithm="HS256"),
@@ -132,14 +126,36 @@ def issue_local_access_token(username: str, password: str) -> dict:
         "expiresIn": int(LOCAL_TOKEN_LIFETIME.total_seconds()),
         "user": {
             "id": user_id,
-            "username": settings.username,
-            "name": settings.display_name,
+            "username": username,
+            "name": display_name,
         },
     }
 
 
+def hash_local_password(password: str) -> tuple[str, str]:
+    salt = secrets.token_hex(16)
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("ascii"),
+        200_000,
+    ).hex()
+    return salt, password_hash
+
+
+def verify_local_password(password: str, salt: str, password_hash: str) -> bool:
+    try:
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt.encode("ascii"),
+            200_000,
+        ).hex()
+    except (UnicodeEncodeError, ValueError):
+        return False
+    return hmac.compare_digest(candidate, password_hash)
 def _get_local_current_user(token: str) -> dict:
-    settings = get_local_auth_settings()
+    settings = get_direct_auth_settings()
     try:
         claims = jwt.decode(
             token,
@@ -152,7 +168,13 @@ def _get_local_current_user(token: str) -> dict:
     except jwt.InvalidTokenError as error:
         raise _unauthorized("The local development access token is invalid or expired.") from error
 
-    expected_user_id = str(uuid5(NAMESPACE_URL, f"sysnet-mail-monitor-local:{settings.username.casefold()}"))
+    preferred_username = claims.get("preferred_username")
+    if not isinstance(preferred_username, str) or not preferred_username:
+        raise _unauthorized("The local development access token is invalid or expired.")
+    expected_user_id = str(uuid5(
+        NAMESPACE_URL,
+        f"sysnet-mail-monitor-local:{preferred_username.casefold()}",
+    ))
     if (
         claims.get("auth_mode") != "local"
         or claims.get("tid") != LOCAL_TENANT_ID
@@ -166,11 +188,13 @@ def _get_local_current_user(token: str) -> dict:
     return claims
 
 
+
+
 def get_current_user(
     authorization: Annotated[str | None, Header()] = None,
 ) -> dict:
     mode = get_auth_mode()
-    if mode == "local":
+    if mode == "direct":
         if not authorization:
             raise _unauthorized("A local development access token is required.")
         scheme, separator, token = authorization.partition(" ")

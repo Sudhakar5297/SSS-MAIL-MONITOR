@@ -3,16 +3,25 @@ from datetime import datetime, timedelta, timezone
 import unittest
 from uuid import uuid4
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/sysnet_mail_monitor")
 
-from backend.app.authorization import resolve_mailbox_access
+from backend.app.authorization import resolve_application_access, resolve_mailbox_access
 from backend.app.database import Base
-from backend.app.main import _require_delivery_grant, dashboard, get_mailbox
-from backend.app.models import Delivery, Mailbox, MailboxGrant
+from backend.app.main import _replace_role_permissions, _require_delivery_grant, dashboard, get_mailbox
+from backend.app.models import (
+    Delivery,
+    Mailbox,
+    MailboxGrant,
+    RbacPermission,
+    RbacPrincipal,
+    RbacRole,
+    RbacRolePermission,
+    RbacUserRole,
+)
 from backend.app.workflow import WorkflowError
 
 
@@ -140,6 +149,141 @@ class MailboxAuthorizationTests(unittest.TestCase):
         with self.assertRaises(WorkflowError) as raised:
             get_mailbox("mailbox-b", self.session, user)
         self.assertEqual(raised.exception.status_code, 404)
+
+
+class ApplicationAuthorizationTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        ).execution_options(schema_translate_map={"mail_monitor": None})
+        Base.metadata.create_all(self.engine)
+        self.session = Session(self.engine, expire_on_commit=False)
+        self.permission = RbacPermission(
+            id="permission-rbac",
+            key="rbac.manage",
+            feature="Access",
+            name="Manage access",
+            description="Manage roles and permissions.",
+        )
+        self.role = RbacRole(
+            id="role-admin",
+            key="administrator",
+            name="Administrator",
+            description="Full access.",
+            is_system=True,
+            hierarchy_level=80,
+        )
+        self.principal = RbacPrincipal(
+            id="principal-row",
+            tenant_id=TENANT_ID,
+            principal_id=USER_ID,
+            display_name="Test Administrator",
+            email="admin@example.com",
+        )
+        self.session.add_all([
+            self.permission,
+            self.role,
+            self.principal,
+            RbacRolePermission(
+                role_id=self.role.id,
+                permission_id=self.permission.id,
+            ),
+            RbacUserRole(
+                principal_id=self.principal.id,
+                role_id=self.role.id,
+                assigned_by="test",
+            ),
+        ])
+        self.session.commit()
+
+    def tearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    def test_application_permission_is_resolved_from_assigned_role(self):
+        access = resolve_application_access(self.session, {
+            "tid": TENANT_ID,
+            "oid": USER_ID,
+        })
+
+        self.assertTrue(access.can("rbac.manage"))
+        self.assertFalse(access.can("settings.configure"))
+
+    def test_application_permission_is_limited_to_the_current_tenant(self):
+        access = resolve_application_access(self.session, {
+            "tid": "22222222-3333-4444-5555-666666666666",
+            "oid": USER_ID,
+        })
+
+        self.assertFalse(access.can("rbac.manage"))
+
+    def test_administrator_cannot_control_super_administrator(self):
+        access = resolve_application_access(self.session, {
+            "tid": TENANT_ID,
+            "oid": USER_ID,
+        })
+
+        self.assertFalse(access.can_manage_role(100))
+        self.assertTrue(access.can_manage_role(60))
+
+    def test_super_administrator_controls_every_role(self):
+        super_role = RbacRole(
+            id="role-super",
+            key="super_administrator",
+            name="Super Administrator",
+            description="Top-level access.",
+            is_system=True,
+            hierarchy_level=100,
+        )
+        self.session.add(super_role)
+        self.session.flush()
+        self.session.add(RbacRolePermission(
+            role_id=super_role.id,
+            permission_id=self.permission.id,
+        ))
+        self.session.add(RbacUserRole(
+            principal_id=self.principal.id,
+            role_id=super_role.id,
+            assigned_by="test",
+        ))
+        self.session.commit()
+
+        access = resolve_application_access(self.session, {
+            "tid": TENANT_ID,
+            "oid": USER_ID,
+        })
+
+        self.assertTrue(access.is_super_administrator)
+        self.assertTrue(access.can_manage_role(100))
+        self.assertTrue(access.can_manage_role(80))
+
+    def test_system_role_permissions_can_be_changed_by_an_authorized_caller(self):
+        additional = RbacPermission(
+            id="permission-settings",
+            key="settings.configure",
+            feature="Settings",
+            name="Configure settings",
+            description="Configure application settings.",
+        )
+        self.session.add(additional)
+        self.session.commit()
+
+        _replace_role_permissions(
+            self.session,
+            self.role.id,
+            ["rbac.manage", "settings.configure"],
+        )
+        self.session.commit()
+
+        role_keys = self.session.scalars(
+            select(RbacPermission.key)
+            .join(RbacRolePermission, RbacRolePermission.permission_id == RbacPermission.id)
+            .where(RbacRolePermission.role_id == self.role.id)
+            .order_by(RbacPermission.key)
+        ).all()
+        self.assertEqual(role_keys, ["rbac.manage", "settings.configure"])
 
     def test_delivery_action_grants_require_both_mailbox_view_and_action_scope(self):
         now = datetime.now(timezone.utc)

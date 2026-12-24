@@ -39,6 +39,10 @@ class Mailbox(Base):
     __tablename__ = "mailboxes"
     __table_args__ = (
         CheckConstraint("ack_sla_seconds > 0", name="ck_mailbox_positive_sla"),
+        CheckConstraint(
+            "supervisor_alert_seconds > 0 AND alert_repeat_seconds > 0",
+            name="ck_mailbox_positive_alert",
+        ),
         UniqueConstraint("email", name="uq_mailboxes_email"),
     )
 
@@ -51,6 +55,8 @@ class Mailbox(Base):
     health_status: Mapped[str] = mapped_column(String(32), nullable=False, default="not_configured")
     last_successful_sync_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     ack_sla_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=900)
+    supervisor_alert_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=600)
+    alert_repeat_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
     deliveries: Mapped[list["Delivery"]] = relationship(back_populates="mailbox")
     grants: Mapped[list["MailboxGrant"]] = relationship(back_populates="mailbox")
     sync_cursors: Mapped[list["GraphSyncCursor"]] = relationship(back_populates="mailbox")
@@ -118,6 +124,118 @@ class MailboxGrant(Base):
     mailbox: Mapped[Mailbox] = relationship(back_populates="grants")
 
 
+class RbacPermission(Base):
+    __tablename__ = "rbac_permissions"
+    __table_args__ = (
+        UniqueConstraint("key", name="uq_rbac_permission_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    key: Mapped[str] = mapped_column(String(100), nullable=False)
+    feature: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class RbacRole(Base):
+    __tablename__ = "rbac_roles"
+    __table_args__ = (
+        CheckConstraint(
+            "hierarchy_level >= 0 AND hierarchy_level <= 100",
+            name="ck_rbac_role_hierarchy_level",
+        ),
+        UniqueConstraint("key", name="uq_rbac_role_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    key: Mapped[str] = mapped_column(String(100), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False)
+    is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    hierarchy_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class RbacRolePermission(Base):
+    __tablename__ = "rbac_role_permissions"
+    __table_args__ = (
+        UniqueConstraint("role_id", "permission_id", name="uq_rbac_role_permission"),
+    )
+
+    role_id: Mapped[str] = mapped_column(
+        ForeignKey("mail_monitor.rbac_roles.id", name="fk_rbac_role_permission_role"),
+        primary_key=True,
+    )
+    permission_id: Mapped[str] = mapped_column(
+        ForeignKey("mail_monitor.rbac_permissions.id", name="fk_rbac_role_permission_permission"),
+        primary_key=True,
+    )
+
+
+class RbacPrincipal(Base):
+    __tablename__ = "rbac_principals"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "principal_id", name="uq_rbac_principal_tenant_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    principal_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class RbacUserRole(Base):
+    __tablename__ = "rbac_user_roles"
+    __table_args__ = (
+        UniqueConstraint("principal_id", "role_id", name="uq_rbac_user_role"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    principal_id: Mapped[str] = mapped_column(
+        ForeignKey("mail_monitor.rbac_principals.id", name="fk_rbac_user_role_principal"),
+        nullable=False,
+    )
+    role_id: Mapped[str] = mapped_column(
+        ForeignKey("mail_monitor.rbac_roles.id", name="fk_rbac_user_role_role"),
+        nullable=False,
+    )
+    assigned_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    assigned_by: Mapped[str] = mapped_column(String(200), nullable=False)
+
+
+class LocalUser(Base):
+    __tablename__ = "local_users"
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_local_user_username"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    username: Mapped[str] = mapped_column(String(128), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_salt: Mapped[str] = mapped_column(String(64), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class ApplicationSetting(Base):
+    __tablename__ = "application_settings"
+    __table_args__ = (
+        UniqueConstraint("key", name="uq_application_setting_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    key: Mapped[str] = mapped_column(String(100), nullable=False)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_by: Mapped[str] = mapped_column(String(200), nullable=False)
+
+
 class Delivery(Base):
     __tablename__ = "deliveries"
     __table_args__ = (
@@ -147,6 +265,8 @@ class Delivery(Base):
     received_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     captured_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
     due_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    alert_due_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    alert_repeat_seconds: Mapped[int | None] = mapped_column(Integer)
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     outlook_url: Mapped[str | None] = mapped_column(String(2048))
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
@@ -157,6 +277,49 @@ class Delivery(Base):
 
     mailbox: Mapped[Mailbox] = relationship(back_populates="deliveries")
     audit_events: Mapped[list["AuditEvent"]] = relationship(back_populates="delivery")
+    alert_schedules: Mapped[list["AlertSchedule"]] = relationship(back_populates="delivery")
+
+
+class AlertSchedule(Base):
+    __tablename__ = "alert_schedules"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'retrying', 'dispatched', 'cancelled', 'failed')",
+            name="ck_alert_schedule_status",
+        ),
+        CheckConstraint("attempts >= 0", name="ck_alert_schedule_attempts"),
+        UniqueConstraint(
+            "delivery_id",
+            "reopen_cycle",
+            "sequence",
+            name="uq_alert_schedule_delivery_cycle_sequence",
+        ),
+        Index(
+            "ix_alert_schedule_due",
+            "status",
+            "next_attempt_at",
+            "due_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    delivery_id: Mapped[str] = mapped_column(
+        ForeignKey("mail_monitor.deliveries.id", name="fk_alert_schedules_delivery_id"),
+        nullable=False,
+    )
+    reopen_cycle: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    due_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    last_error: Mapped[str | None] = mapped_column(String(1000))
+    provider_reference: Mapped[str | None] = mapped_column(String(512))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    dispatched_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    delivery: Mapped[Delivery] = relationship(back_populates="alert_schedules")
 
 
 class AuditEvent(Base):

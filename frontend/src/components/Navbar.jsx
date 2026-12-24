@@ -1,10 +1,17 @@
 import { useState } from 'react'
-import { Bell, ChevronDown, LogOut, RefreshCw, ShieldCheck } from 'lucide-react'
+import { Bell, ChevronDown, LogOut, RefreshCw, ShieldCheck, TriangleAlert } from 'lucide-react'
 
-export default function Navbar({ lastUpdated, overdueCount, connectedCount, totalMailboxes, sourceMode, onRefresh, refreshing, userName, userEmail, onSignOut }) {
+export default function Navbar({ lastUpdated, overdueCount, pendingCount, connectedCount, totalMailboxes, sourceMode, onRefresh, refreshing, userName, userEmail, onSignOut }) {
   const [profileOpen, setProfileOpen] = useState(false)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
-  const unavailable = sourceMode === 'unavailable' || sourceMode === 'unconfigured'
+  const sourceLabel = sourceMode === 'unavailable'
+    ? 'API unavailable'
+    : sourceMode === 'unconfigured'
+      ? 'No live source'
+      : sourceMode === 'degraded'
+        ? 'Source attention'
+        : 'Live monitoring'
+  const sourceTone = sourceMode === 'live' ? 'live' : sourceMode === 'unavailable' ? 'error' : 'warning'
   const initials = (userName || userEmail || 'User').split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((part) => part[0]).join('').toUpperCase()
 
   return (
@@ -16,9 +23,9 @@ export default function Navbar({ lastUpdated, overdueCount, connectedCount, tota
         <span className="brand-product">Mail Monitoring Centre</span>
       </a>
       <div className="topbar-actions">
-        <span className={`live-pill ${unavailable ? 'demo' : ''}`}><span className="live-dot" /> {sourceMode === 'unavailable' ? 'API unavailable' : sourceMode === 'unconfigured' ? 'Graph mailbox sync not configured' : 'Live Monitoring'} {totalMailboxes > 0 && <span className="live-hours">({connectedCount}/{totalMailboxes} sources)</span>}</span>
-        <button className="updated-button" onClick={onRefresh} title="Refresh dashboard" disabled={refreshing}>
-          <span>Last updated <b>{lastUpdated || '—'}</b></span><RefreshCw size={14} className={refreshing ? 'refreshing-icon' : ''} />
+        <span className={`source-status source-${sourceTone}`}><span className="source-status-dot" /> {sourceLabel} {totalMailboxes > 0 && <span className="source-status-count">{connectedCount}/{totalMailboxes}</span>}</span>
+        <button className="updated-button" onClick={onRefresh} title={`Refresh dashboard${lastUpdated ? ` · Last updated ${lastUpdated}` : ''}`} aria-label={`Refresh dashboard${lastUpdated ? `. Last updated ${lastUpdated}` : ''}`} disabled={refreshing}>
+          <RefreshCw size={16} className={refreshing ? 'refreshing-icon' : ''} />
         </button>
         <div className="notification-wrap">
           <button className="icon-button notification-button" aria-label={`${overdueCount} overdue email notifications`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen(!notificationsOpen)}>
@@ -26,8 +33,21 @@ export default function Navbar({ lastUpdated, overdueCount, connectedCount, tota
             {overdueCount > 0 && <span className="notification-count">{overdueCount}</span>}
           </button>
           {notificationsOpen && <div className="popover notification-popover">
-            <div className="popover-title">Overdue email alerts</div>
-            <p>{overdueCount ? `${overdueCount} pending delivery${overdueCount === 1 ? '' : 'ies'} have passed their saved acknowledgement due time.` : 'No overdue deliveries in the current snapshot.'}</p>
+            <div className="popover-title">Operations alerts</div>
+            <div className="notification-summary">
+              <div className={overdueCount ? 'alert-row urgent' : 'alert-row'}>
+                <TriangleAlert size={15} />
+                <span><b>{overdueCount ? `${overdueCount} overdue` : 'No overdue emails'}</b><small>{overdueCount ? 'Acknowledgement due time has passed.' : 'No acknowledgement deadlines have passed.'}</small></span>
+              </div>
+              <div className={pendingCount > overdueCount ? 'alert-row' : 'alert-row muted'}>
+                <Bell size={15} />
+                <span><b>{pendingCount} pending</b><small>{pendingCount ? 'Awaiting explicit portal acknowledgement.' : 'No pending deliveries in the current snapshot.'}</small></span>
+              </div>
+              <div className={`alert-row ${sourceMode === 'live' ? 'healthy' : 'muted'}`}>
+                <ShieldCheck size={15} />
+                <span><b>{sourceLabel}</b><small>{totalMailboxes ? `${connectedCount} of ${totalMailboxes} sources healthy.` : 'No live source is available.'}</small></span>
+              </div>
+            </div>
           </div>}
         </div>
         <div className="profile-wrap">
