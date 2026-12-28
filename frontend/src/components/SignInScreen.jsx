@@ -1,6 +1,7 @@
 import {
+  Activity,
   ArrowRight,
-  CheckCircle2,
+  Clock3,
   Eye,
   EyeOff,
   LockKeyhole,
@@ -46,64 +47,55 @@ export default function SignInScreen({
   const showEntraButton = Boolean(onSignIn) && !setupRequired && !creating
 
   return (
-    <main className="signin-screen">
-      <section className="signin-layout">
-        <div className="signin-visual">
-          <div className="signin-brand">
-            <span className="signin-brand-mark"><ShieldCheck size={26} /></span>
-            <span>SYSNET ONE</span>
+    <main className="auth-hero-screen">
+      <div className="auth-hero-container">
+        <section className="auth-hero-copy">
+          <span className="auth-status-pill">
+            <i /> All systems operational
+          </span>
+          <h1>
+            Sysnet
+            <span>Mail Monitor</span>
+          </h1>
+          <p>
+            Comprehensive mail SLA operations. Monitor shared mailboxes, track explicit acknowledgements, and maintain immutable audit accountability 24/7.
+          </p>
+          <div className="auth-feature-pills">
+            <span><Mail size={15} /> Mailbox Monitoring</span>
+            <span><Clock3 size={15} /> SLA Tracking</span>
+            <span><Activity size={15} /> Audit &amp; Escalation</span>
+            <span><ShieldCheck size={15} /> Entra SSO &amp; MFA</span>
           </div>
-          <div className="signin-visual-copy">
-            <span className="signin-kicker">MAIL OPERATIONS PLATFORM</span>
-            <h1>Know what needs attention.</h1>
-            <p>One secure view of incoming mail, acknowledgement SLAs, escalations, and immutable audit accountability across your monitored mailboxes.</p>
-          </div>
-          <div className="signin-features">
-            <span><CheckCircle2 size={16} /> Explicit named-user acknowledgement</span>
-            <span><CheckCircle2 size={16} /> Microsoft Entra ID &amp; RBAC security</span>
-            <span><CheckCircle2 size={16} /> Durable audit and escalation history</span>
-            <span><CheckCircle2 size={16} /> Mailbox-scoped access control</span>
-          </div>
-          <div className="signin-visual-footer">
-            <span><LockKeyhole size={14} /> Protected operations access</span>
-            <small>Mail Monitoring Centre</small>
-          </div>
-        </div>
+        </section>
 
-        <div className="signin-auth-panel">
-          <div className="signin-auth-content">
-            <div className="signin-auth-heading">
-              <span className="signin-mobile-brand"><ShieldCheck size={22} /></span>
-              <span className="signin-mode">
-                {creating
-                  ? 'Initial Setup'
-                  : dualMode
-                    ? 'Enterprise SSO & Direct Sign-In'
-                    : directMode
-                      ? 'Direct Sign-In'
-                      : setupRequired
-                        ? 'Configuration Required'
-                        : 'Enterprise SSO'}
-              </span>
+        <section className="auth-card-column">
+          <div className="auth-card">
+            <div className="auth-card-brand">
+              <img src="/sysnet-logo.png" alt="SYSNET logo" />
+              <div>
+                <b>SYSNET</b>
+                <span>SYSTEM AND SOLUTIONS PTE LTD</span>
+              </div>
+            </div>
+
+            <div className="auth-card-heading">
               <h2>
                 {creating
                   ? 'Create Super Administrator'
-                  : directMode
-                    ? 'Sign in to Mail Monitor'
-                    : setupRequired
-                      ? 'Entra setup required'
-                      : 'Welcome back'}
+                  : setupRequired
+                    ? 'Entra setup required'
+                    : 'Welcome back'}
               </h2>
               <p>
                 {creating
                   ? 'Create the first Super Administrator account to manage users, roles, and mailbox permissions.'
                   : dualMode
-                    ? 'Sign in with Microsoft Entra ID (SSO + MFA) or use your direct fallback credentials.'
+                    ? 'Sign in with your organization account or fallback credentials.'
                     : directMode
-                      ? 'Sign in using your username or work email address and password.'
+                      ? 'Sign in to continue to Mail Monitoring Centre.'
                       : setupRequired
                         ? 'Microsoft Entra authentication is not configured for this frontend.'
-                        : 'Sign in with your Microsoft Entra organization account to access Mail Monitor.'}
+                        : 'Sign in with your Microsoft Entra account to continue.'}
               </p>
             </div>
 
@@ -118,7 +110,7 @@ export default function SignInScreen({
                 {showEntraButton && !directMode && (
                   <>
                     <button
-                      className="signin-button"
+                      className="auth-primary-btn"
                       type="button"
                       onClick={onSignIn}
                       disabled={busy}
@@ -127,12 +119,8 @@ export default function SignInScreen({
                       {busy ? 'Redirecting to Microsoft…' : 'Sign in with Microsoft'}
                       {!busy && <ArrowRight size={17} />}
                     </button>
-                    <div className="signin-form-options" style={{ marginTop: 14, justifyContent: 'center' }}>
+                    <div className="auth-card-links">
                       <button type="button" onClick={onForgotPassword}>Forgot password?</button>
-                    </div>
-                    <div className="signin-security-note">
-                      <ShieldCheck size={15} />
-                      <span>Use your organization email via Microsoft Entra ID. Access is governed by assigned roles and mailbox grants.</span>
                     </div>
                   </>
                 )}
@@ -140,7 +128,7 @@ export default function SignInScreen({
                 {directMode && (
                   <>
                     <form
-                      className="signin-form"
+                      className="auth-form"
                       onSubmit={(event) => {
                         event.preventDefault()
                         if (creating) {
@@ -152,9 +140,9 @@ export default function SignInScreen({
                     >
                       {creating && (
                         <label htmlFor="signin-display-name">
-                          Display name
-                          <span className="signin-field">
-                            <UserRound size={17} />
+                          <span>Display name</span>
+                          <span className="auth-input-wrap">
+                            <UserRound size={16} />
                             <input
                               id="signin-display-name"
                               autoComplete="name"
@@ -168,9 +156,9 @@ export default function SignInScreen({
                       )}
 
                       <label htmlFor="signin-username">
-                        {creating ? 'Username' : 'Username or email'}
-                        <span className="signin-field">
-                          <Mail size={17} />
+                        <span>{creating ? 'Username' : 'Username'}</span>
+                        <span className="auth-input-wrap">
+                          <UserRound size={16} />
                           <input
                             id="signin-username"
                             autoComplete="username"
@@ -184,10 +172,17 @@ export default function SignInScreen({
                         </span>
                       </label>
 
-                      <label htmlFor="signin-password">
-                        Password
-                        <span className="signin-field password-field">
-                          <LockKeyhole size={17} />
+                      <div>
+                        <div className="auth-label-row">
+                          <label htmlFor="signin-password">Password</label>
+                          {!creating && (
+                            <button type="button" className="auth-forgot-link" onClick={onForgotPassword}>
+                              Forgot password?
+                            </button>
+                          )}
+                        </div>
+                        <span className="auth-input-wrap">
+                          <LockKeyhole size={16} />
                           <input
                             id="signin-password"
                             type={showPassword ? 'text' : 'password'}
@@ -200,23 +195,23 @@ export default function SignInScreen({
                           />
                           <button
                             type="button"
-                            className="password-toggle"
+                            className="auth-eye-btn"
                             onClick={() => setShowPassword((current) => !current)}
                             aria-label={showPassword ? 'Hide password' : 'Show password'}
                           >
-                            {showPassword ? <EyeOff size={17} /> : <Eye size={17} />}
+                            {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                           </button>
                         </span>
                         {passwordTooShort && (
-                          <small style={{ color: '#b91c1c', fontWeight: 500 }}>Password must be at least 8 characters.</small>
+                          <small className="auth-field-error">Password must be at least 8 characters.</small>
                         )}
-                      </label>
+                      </div>
 
                       {creating && (
                         <label htmlFor="signin-confirm-password">
-                          Confirm password
-                          <span className="signin-field password-field">
-                            <LockKeyhole size={17} />
+                          <span>Confirm password</span>
+                          <span className="auth-input-wrap">
+                            <LockKeyhole size={16} />
                             <input
                               id="signin-confirm-password"
                               type={showPassword ? 'text' : 'password'}
@@ -229,20 +224,13 @@ export default function SignInScreen({
                             />
                           </span>
                           {passwordsMismatch && (
-                            <small style={{ color: '#b91c1c', fontWeight: 500 }}>Passwords do not match.</small>
+                            <small className="auth-field-error">Passwords do not match.</small>
                           )}
                         </label>
                       )}
 
-                      {!creating && (
-                        <div className="signin-form-options">
-                          <span>Username or email login</span>
-                          <button type="button" onClick={onForgotPassword}>Forgot password?</button>
-                        </div>
-                      )}
-
                       <button
-                        className="signin-button"
+                        className="auth-primary-btn"
                         type="submit"
                         disabled={
                           busy ||
@@ -254,21 +242,18 @@ export default function SignInScreen({
                         {busy && <span className="signin-spinner" />}
                         {busy
                           ? (creating ? 'Creating account…' : 'Signing in…')
-                          : (creating ? 'Create Super Administrator' : 'Sign in securely')}
+                          : (creating ? 'Create Super Administrator' : 'Sign In')}
                         {!busy && <ArrowRight size={17} />}
                       </button>
                     </form>
 
                     {showEntraButton && (
                       <>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '18px 0', color: '#64748b', fontSize: 12 }}>
-                          <span style={{ flex: 1, height: 1, background: '#e2e8f0' }} />
-                          <span>OR</span>
-                          <span style={{ flex: 1, height: 1, background: '#e2e8f0' }} />
+                        <div className="auth-divider">
+                          <span /><em>OR</em><span />
                         </div>
                         <button
-                          className="signin-button"
-                          style={{ background: '#ffffff', color: '#0f172a', border: '1px solid #cbd5e1' }}
+                          className="auth-sso-btn"
                           type="button"
                           onClick={onSignIn}
                           disabled={busy}
@@ -280,27 +265,21 @@ export default function SignInScreen({
                     )}
 
                     {entraSetupPending && (
-                      <div className="signin-security-note" style={{ marginTop: 12 }}>
-                        <ShieldCheck size={15} />
-                        <span>Entra ID SSO is in dual mode, awaiting <code>VITE_ENTRA_TENANT_ID</code>, <code>VITE_ENTRA_CLIENT_ID</code>, and <code>VITE_ENTRA_API_SCOPE</code> in <code>frontend/.env</code>.</span>
+                      <div className="auth-setup-hint">
+                        <ShieldCheck size={14} />
+                        <span>Entra SSO ready once <code>VITE_ENTRA_*</code> variables are configured.</span>
                       </div>
                     )}
-
-                    <div className="signin-security-note">
-                      <ShieldCheck size={15} />
-                      <span>Database-backed role and mailbox permissions are enforced on every request.</span>
-                    </div>
                   </>
                 )}
               </>
             )}
           </div>
-          <footer className="signin-auth-footer">
-            <span>SYSNET ONE · Mail Monitoring Centre</span>
-            <span>Authorized operations access only</span>
+          <footer className="auth-card-footer">
+            © 2026 SYSNET ONE · Mail Monitoring Centre
           </footer>
-        </div>
-      </section>
+        </section>
+      </div>
     </main>
   )
 }

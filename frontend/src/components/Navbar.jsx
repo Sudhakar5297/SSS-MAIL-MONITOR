@@ -29,8 +29,8 @@ export default function Navbar({ lastUpdated, overdueCount, pendingCount, connec
     <header className="topbar" style={{ paddingLeft: 0 }}>
       <style>{'@media (max-width: 900px) { .topbar-title { display: none; } }'}</style>
       <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', height: '100%' }}>
-      <a className="brand" href="#" aria-label="Home" style={{ width: sidebarWidth, alignSelf: 'stretch', boxSizing: 'border-box', paddingLeft: 20, borderRight: '1px solid rgba(255, 255, 255, 0.18)' }}>
-        <span className="brand-mark"><ShieldCheck size={21} strokeWidth={2.2} /></span>
+      <a className="brand" href="#" aria-label="Home" style={{ width: sidebarWidth, alignSelf: 'stretch', boxSizing: 'border-box', paddingLeft: 20, borderRight: '1px solid rgba(255, 255, 255, 0.14)' }}>
+        <span className="brand-mark brand-logo-wrap"><img src="/sysnet-logo.png" alt="SYSNET ONE logo" className="brand-logo-img" /></span>
         <span className="brand-name">SYSNET <b>ONE</b></span>
       </a>
       <span className="topbar-title" style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', whiteSpace: 'nowrap', fontSize: 16, fontWeight: 600, color: '#fff', pointerEvents: 'none' }}>Mail Monitoring Centre</span>
@@ -44,7 +44,7 @@ export default function Navbar({ lastUpdated, overdueCount, pendingCount, connec
         <div className="notification-wrap">
           <button type="button" className="icon-button notification-button" aria-label={`${overdueCount} overdue email notifications`} aria-expanded={openMenu === 'alerts'} onClick={() => toggle('alerts')}>
             <Bell size={18} />
-            {overdueCount > 0 && <span className="notification-count">{overdueCount}</span>}
+            {overdueCount > 0 && <span className="notification-count">{overdueCount > 99 ? '99+' : overdueCount}</span>}
           </button>
           {openMenu === 'alerts' && <div className="popover notification-popover">
             <div className="popover-title">Alerts</div>

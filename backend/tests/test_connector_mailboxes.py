@@ -166,9 +166,18 @@ class ConnectorMailboxTests(unittest.TestCase):
         self.session.commit()
 
         with patch("backend.app.main._require_application_permission"):
-            result = delete_connector_mailbox(mailbox.id, self.session, self.user)
+            soft_result = delete_connector_mailbox(mailbox.id, self.session, self.user)
 
-        self.assertEqual(result, {"id": mailbox.id, "removed": True})
+        self.assertEqual(soft_result, {"id": mailbox.id, "removed": True, "permanent": False})
+        self.assertIsNotNone(self.session.get(Mailbox, mailbox.id).deleted_at)
+
+        with (
+            patch("backend.app.main._require_application_permission"),
+            patch("backend.app.main._require_permanent_delete_access"),
+        ):
+            result = delete_connector_mailbox(mailbox.id, self.session, self.user, permanent=True)
+
+        self.assertEqual(result, {"id": mailbox.id, "removed": True, "permanent": True})
         self.assertEqual(self.session.scalar(select(func.count()).select_from(Mailbox)), 0)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(GraphSyncCursor)), 0)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(MailboxGrant)), 0)

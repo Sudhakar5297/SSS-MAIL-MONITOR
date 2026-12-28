@@ -25,6 +25,13 @@ class LocalUserCreateRequest(BaseModel):
         return clean
 
 
+class LocalUserUpdateRequest(BaseModel):
+    displayName: str | None = Field(default=None, min_length=1, max_length=200)
+    password: str | None = Field(default=None, min_length=8, max_length=1024)
+    enabled: bool | None = None
+    roleId: str | None = Field(default=None, min_length=36, max_length=36)
+
+
 class DirectBootstrapRequest(BaseModel):
     username: str = Field(min_length=3, max_length=128)
     password: str = Field(min_length=8, max_length=1024)
@@ -54,6 +61,12 @@ class RoleCreateRequest(BaseModel):
     permissionKeys: list[str] = Field(default_factory=list)
 
 
+class RoleUpdateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=1000)
+    permissionKeys: list[str] | None = None
+
+
 class RolePermissionRequest(BaseModel):
     permissionKeys: list[str] = Field(default_factory=list)
 
@@ -71,6 +84,12 @@ class PrincipalCreateRequest(BaseModel):
             return str(UUID(value))
         except ValueError as error:
             raise ValueError("Must be a UUID.") from error
+
+
+class PrincipalUpdateRequest(BaseModel):
+    displayName: str | None = Field(default=None, min_length=1, max_length=200)
+    email: str | None = Field(default=None, min_length=1, max_length=254)
+    enabled: bool | None = None
 
 
 class PrincipalRoleRequest(BaseModel):
@@ -118,7 +137,12 @@ class ConnectorMailboxRequest(BaseModel):
 
 
 class ConnectorMailboxUpdateRequest(BaseModel):
-    enabled: bool
+    enabled: bool | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    category: str | None = Field(default=None, min_length=1, max_length=40)
+    acknowledgementMinutes: int | None = Field(default=None, ge=1, le=1440)
+    supervisorAlertMinutes: int | None = Field(default=None, ge=1, le=1440)
+    repeatMinutes: int | None = Field(default=None, ge=1, le=1440)
 
 
 class MailboxGrantCreateRequest(BaseModel):
@@ -144,8 +168,10 @@ class MailboxGrantCreateRequest(BaseModel):
 
 class MailboxGrantUpdateRequest(BaseModel):
     enabled: bool | None = None
+    role: str | None = None
     canViewMail: bool | None = None
     canAcknowledge: bool | None = None
     canReopen: bool | None = None
     canExport: bool | None = None
+    canConfigure: bool | None = None
     canConfigure: bool | None = None

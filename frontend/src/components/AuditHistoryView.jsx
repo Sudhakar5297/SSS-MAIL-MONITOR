@@ -1,5 +1,6 @@
 import { CheckCircle2, Download, MailPlus, RotateCcw, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { formatAppDateTime } from '../utils/emailTime.js'
 
 function csvSafeCell(value) {
   const text = String(value ?? '')
@@ -61,7 +62,7 @@ export default function AuditHistoryView({ history, onReopen, mailboxPermissions
           <td><span className="table-subject">{entry.subject}</span></td>
           <td><span className="audit-engineer"><span className="audit-avatar">{entry.actor.split(' ').map((word) => word[0]).join('').slice(0, 2)}</span>{entry.actor}</span></td>
           <td><span className={entry.eventType === 'mail.email.reopened' ? 'audit-reopened' : entry.eventType === 'mail.email.received' ? 'audit-received' : 'audit-success'}>{entry.eventType === 'mail.email.reopened' ? <RotateCcw size={14} /> : entry.eventType === 'mail.email.received' ? <MailPlus size={14} /> : <CheckCircle2 size={14} />}{eventLabel(entry.eventType)}</span></td>
-          <td>{new Date(entry.occurredAt).toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</td>
+          <td>{formatAppDateTime(entry.occurredAt, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</td>
           <td><span className={entry.breached ? 'audit-breach' : ''}>{entry.reason || (entry.breached ? 'Acknowledged after SLA due time' : '—')}</span></td>
           <td>{canOfferReopen && <button className="table-reopen" disabled={!canReopen} title="A supervisor grant for this mailbox is required to reopen" onClick={() => onReopen(entry)}><RotateCcw size={12} /> Reopen</button>}</td>
         </tr>

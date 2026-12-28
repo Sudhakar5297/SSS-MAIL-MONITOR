@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import MailboxGrid from './MailboxGrid.jsx'
-import { isLate, waitText } from '../utils/emailTime.js'
+import { isLate, waitText, formatAppDateTime } from '../utils/emailTime.js'
 
 const controlStyle = { height: 34, padding: '0 10px', border: '1px solid #cbd5e3', borderRadius: 6, background: '#fff', font: 'inherit', fontSize: 13 }
 
@@ -103,7 +103,7 @@ function GroupedAttention({ emails, mailboxes, now, onOpen, hasMore, onLoadMore 
           <tbody>{rows.map((email) => <tr key={email.id}>
             <td>{email.subject || '(no subject)'}</td>
             <td>{email.senderName}<br /><small>{email.senderAddress}</small></td>
-            <td>{new Date(email.receivedAt).toLocaleString()}</td>
+            <td>{formatAppDateTime(email.receivedAt)}</td>
             <td style={{ color: isLate(email, mailbox, now) ? '#c53030' : 'inherit' }}>{waitText(email, now)}</td>
             <td><button className="export-button" type="button" onClick={() => onOpen(email)}>Open</button></td>
           </tr>)}</tbody>

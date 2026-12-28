@@ -1,8 +1,10 @@
 import {
+  Activity,
   ArrowLeft,
   ArrowRight,
-  CheckCircle2,
+  Clock3,
   KeyRound,
+  Mail,
   MailCheck,
   ShieldCheck,
   UserRound,
@@ -34,80 +36,58 @@ export default function ForgotPasswordScreen({ directMode = false, localMode = f
   }
 
   return (
-    <main className="signin-screen">
-      <section className="signin-layout forgot-layout">
-        <div className="signin-visual">
-          <div className="signin-brand">
-            <span className="signin-brand-mark"><ShieldCheck size={26} /></span>
-            <span>SYSNET ONE</span>
+    <main className="auth-hero-screen">
+      <div className="auth-hero-container">
+        <section className="auth-hero-copy">
+          <span className="auth-status-pill">
+            <i /> Account Recovery
+          </span>
+          <h1>
+            Regain secure
+            <span>Access</span>
+          </h1>
+          <p>
+            Recover access using your organization email (Microsoft Entra ID) or request an administrator reset for a direct username account.
+          </p>
+          <div className="auth-feature-pills">
+            <span><Mail size={15} /> Mailbox Monitoring</span>
+            <span><Clock3 size={15} /> SLA Tracking</span>
+            <span><Activity size={15} /> Audit &amp; Escalation</span>
+            <span><ShieldCheck size={15} /> Entra SSO &amp; MFA</span>
           </div>
-          <div className="signin-visual-copy">
-            <span className="signin-kicker">ACCOUNT RECOVERY</span>
-            <h1>Regain secure access.</h1>
-            <p>Recover access using your organization email (Microsoft Entra ID) or request an administrator reset for a direct username account.</p>
-          </div>
-          <div className="signin-features">
-            <span><CheckCircle2 size={16} /> Microsoft Entra self-service recovery</span>
-            <span><CheckCircle2 size={16} /> Admin-verified direct account resets</span>
-            <span><CheckCircle2 size={16} /> Audit-safe role &amp; mailbox protection</span>
-          </div>
-          <div className="signin-visual-footer">
-            <span><ShieldCheck size={14} /> Authorized account recovery</span>
-            <small>Mail Monitoring Centre</small>
-          </div>
-        </div>
+        </section>
 
-        <div className="signin-auth-panel">
-          <div className="signin-auth-content">
-            <button className="signin-back-button" type="button" onClick={onBack}>
-              <ArrowLeft size={16} /> Back to sign in
+        <section className="auth-card-column">
+          <div className="auth-card">
+            <button className="auth-back-link" type="button" onClick={onBack}>
+              <ArrowLeft size={15} /> Back to sign in
             </button>
 
-            <div className="signin-auth-heading forgot-heading">
-              <span className="signin-mobile-brand"><ShieldCheck size={22} /></span>
-              <span className="signin-mode">Password recovery</span>
-              <h2>Reset your password</h2>
-              <p>Choose whether you sign in with a work email (Microsoft Entra ID) or a direct username.</p>
+            <div className="auth-card-brand">
+              <img src="/sysnet-logo.png" alt="SYSNET logo" />
+              <div>
+                <b>SYSNET</b>
+                <span>SYSTEM AND SOLUTIONS PTE LTD</span>
+              </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 18 }}>
+            <div className="auth-card-heading">
+              <h2>Reset your password</h2>
+              <p>Choose your Microsoft Entra work email or direct username.</p>
+            </div>
+
+            <div className="auth-mode-switch">
               <button
                 type="button"
+                className={mode === 'email' ? 'active' : ''}
                 onClick={() => { setMode('email'); setSubmitted(false) }}
-                style={{
-                  padding: '9px 12px',
-                  borderRadius: 10,
-                  border: mode === 'email' ? '1.5px solid #1d4ed8' : '1px solid #cbd5e1',
-                  background: mode === 'email' ? '#eff6ff' : '#ffffff',
-                  color: mode === 'email' ? '#1d4ed8' : '#334155',
-                  fontWeight: 600,
-                  fontSize: 13,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 6,
-                }}
               >
                 <MailCheck size={15} /> Work email
               </button>
               <button
                 type="button"
+                className={mode === 'username' ? 'active' : ''}
                 onClick={() => { setMode('username'); setSubmitted(false) }}
-                style={{
-                  padding: '9px 12px',
-                  borderRadius: 10,
-                  border: mode === 'username' ? '1.5px solid #1d4ed8' : '1px solid #cbd5e1',
-                  background: mode === 'username' ? '#eff6ff' : '#ffffff',
-                  color: mode === 'username' ? '#1d4ed8' : '#334155',
-                  fontWeight: 600,
-                  fontSize: 13,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 6,
-                }}
               >
                 <UserRound size={15} /> Username
               </button>
@@ -115,11 +95,11 @@ export default function ForgotPasswordScreen({ directMode = false, localMode = f
 
             {mode === 'email' ? (
               <>
-                <form className="signin-form" onSubmit={continueToMicrosoft}>
+                <form className="auth-form" onSubmit={continueToMicrosoft}>
                   <label htmlFor="forgot-email">
-                    Organization email
-                    <span className="signin-field">
-                      <MailCheck size={17} />
+                    <span>Organization email</span>
+                    <span className="auth-input-wrap">
+                      <MailCheck size={16} />
                       <input
                         id="forgot-email"
                         type="email"
@@ -132,13 +112,13 @@ export default function ForgotPasswordScreen({ directMode = false, localMode = f
                       />
                     </span>
                   </label>
-                  <button className="signin-button" type="submit" disabled={!email.trim()}>
+                  <button className="auth-primary-btn" type="submit" disabled={!email.trim()}>
                     Continue to Microsoft recovery <ArrowRight size={17} />
                   </button>
                 </form>
-                <div className="signin-security-note">
-                  <ShieldCheck size={15} />
-                  <span>You will continue on Microsoft’s secure account recovery portal for Entra ID accounts.</span>
+                <div className="auth-setup-hint">
+                  <ShieldCheck size={14} />
+                  <span>You will continue on Microsoft’s secure account recovery portal.</span>
                 </div>
               </>
             ) : submitted ? (
@@ -150,17 +130,17 @@ export default function ForgotPasswordScreen({ directMode = false, localMode = f
                     <span>For security, direct account passwords cannot be reset from a public browser screen. Contact your Super Administrator to update your password or switch your account to Microsoft Entra ID SSO.</span>
                   </div>
                 </div>
-                <button className="signin-button" type="button" onClick={onBack}>
+                <button className="auth-primary-btn" type="button" onClick={onBack}>
                   Return to sign in <ArrowRight size={17} />
                 </button>
               </>
             ) : (
               <>
-                <form className="signin-form" onSubmit={submitUsernameRecovery}>
+                <form className="auth-form" onSubmit={submitUsernameRecovery}>
                   <label htmlFor="forgot-username">
-                    Direct username
-                    <span className="signin-field">
-                      <UserRound size={17} />
+                    <span>Direct username</span>
+                    <span className="auth-input-wrap">
+                      <UserRound size={16} />
                       <input
                         id="forgot-username"
                         autoComplete="username"
@@ -172,23 +152,22 @@ export default function ForgotPasswordScreen({ directMode = false, localMode = f
                       />
                     </span>
                   </label>
-                  <button className="signin-button" type="submit" disabled={!username.trim()}>
+                  <button className="auth-primary-btn" type="submit" disabled={!username.trim()}>
                     View reset instructions <ArrowRight size={17} />
                   </button>
                 </form>
-                <div className="signin-security-note">
-                  <ShieldCheck size={15} />
-                  <span>Direct usernames are managed by your system administrator to protect mailbox and audit permissions.</span>
+                <div className="auth-setup-hint">
+                  <ShieldCheck size={14} />
+                  <span>Direct usernames are managed by your system administrator.</span>
                 </div>
               </>
             )}
           </div>
-          <footer className="signin-auth-footer">
-            <span>SYSNET ONE · Mail Monitoring Centre</span>
-            <span>Authorized operations access only</span>
+          <footer className="auth-card-footer">
+            © 2026 SYSNET ONE · Mail Monitoring Centre
           </footer>
-        </div>
-      </section>
+        </section>
+      </div>
     </main>
   )
 }

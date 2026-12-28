@@ -1,6 +1,7 @@
 import { ArrowUpRight, Check, Clock3, ExternalLink, Inbox, Mail, ShieldCheck, Unplug } from 'lucide-react'
+import { formatAppTime } from '../utils/emailTime.js'
 
-const formatTime = (timestamp) => new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const formatTime = (timestamp) => formatAppTime(timestamp, { hour: '2-digit', minute: '2-digit' })
 
 export default function MailboxDetail({ mailbox, emails, now, onAcknowledge, onOpen, acknowledgingIds = [], permissions = {} }) {
   if (!mailbox) return <section className="panel detail-panel detail-empty"><Inbox size={24} /><b>Select a mailbox</b><span>Choose an inbox to view its current status.</span></section>

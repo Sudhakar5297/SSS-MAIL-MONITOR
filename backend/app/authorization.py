@@ -84,6 +84,10 @@ class ApplicationAccess:
     def is_super_administrator(self) -> bool:
         return "super_administrator" in self.role_keys
 
+    @property
+    def is_admin_or_super(self) -> bool:
+        return "super_administrator" in self.role_keys or "administrator" in self.role_keys
+
     def can_manage_role(self, target_level: int) -> bool:
         if not self.can("rbac.manage"):
             return False
@@ -104,7 +108,9 @@ def resolve_application_access(session: Session, user: dict) -> ApplicationAcces
             RbacPrincipal.tenant_id == user["tid"],
             RbacPrincipal.principal_id == user["oid"],
             RbacPrincipal.enabled.is_(True),
+            RbacPrincipal.deleted_at.is_(None),
             RbacRole.enabled.is_(True),
+            RbacRole.deleted_at.is_(None),
             RbacPermission.enabled.is_(True),
         )
     ).all()
@@ -136,6 +142,7 @@ def resolve_mailbox_access(session: Session, user: dict) -> MailboxAccess:
         select(MailboxGrant).where(
             MailboxGrant.tenant_id == tenant_id,
             MailboxGrant.enabled.is_(True),
+            MailboxGrant.deleted_at.is_(None),
             or_(*principals),
         )
     ).all()
@@ -171,7 +178,7 @@ def resolve_effective_mailbox_access(session: Session, user: dict) -> MailboxAcc
     if not app_access.is_super_administrator:
         return resolve_mailbox_access(session, user)
 
-    mailbox_ids = session.scalars(select(Mailbox.id)).all()
+    mailbox_ids = session.scalars(select(Mailbox.id).where(Mailbox.deleted_at.is_(None))).all()
     access = MailboxAccess()
     for mailbox_id in mailbox_ids:
         access.permissions[mailbox_id] = {

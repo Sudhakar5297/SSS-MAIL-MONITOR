@@ -56,7 +56,8 @@ export const updateApplicationSettings = (settings) =>
     body: JSON.stringify({ settings }),
   })
 
-export const getConnectorStatus = () => request('/api/v1/connectors/status')
+export const getConnectorStatus = ({ includeDeleted = false } = {}) =>
+  request(`/api/v1/connectors/status${includeDeleted ? '?include_deleted=true' : ''}`)
 
 export const configureConnectorCredentials = (credentials) =>
   request('/api/v1/connectors/credentials', {
@@ -76,23 +77,45 @@ export const configureConnectorMailbox = (mailbox) =>
     body: JSON.stringify(mailbox),
   })
 
-export const updateConnectorMailbox = (mailboxId, enabled) =>
+export const updateConnectorMailbox = (mailboxId, payload) =>
   request(`/api/v1/connectors/mailboxes/${encodeURIComponent(mailboxId)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ enabled }),
+    body: JSON.stringify(typeof payload === 'boolean' ? { enabled: payload } : payload),
   })
 
-export const deleteConnectorMailbox = (mailboxId) =>
-  request(`/api/v1/connectors/mailboxes/${encodeURIComponent(mailboxId)}`, {
+export const deleteConnectorMailbox = (mailboxId, { permanent = false } = {}) =>
+  request(`/api/v1/connectors/mailboxes/${encodeURIComponent(mailboxId)}${permanent ? '?permanent=true' : ''}`, {
     method: 'DELETE',
   })
 
-export const getRbacCatalog = () => request('/api/v1/rbac/catalog')
+export const restoreConnectorMailbox = (mailboxId) =>
+  request(`/api/v1/connectors/mailboxes/${encodeURIComponent(mailboxId)}/restore`, {
+    method: 'POST',
+  })
+
+export const getRbacCatalog = ({ includeDeleted = false } = {}) =>
+  request(`/api/v1/rbac/catalog${includeDeleted ? '?include_deleted=true' : ''}`)
 
 export const createRbacRole = (role) => request('/api/v1/rbac/roles', {
   method: 'POST',
   body: JSON.stringify(role),
 })
+
+export const updateRbacRole = (roleId, role) =>
+  request(`/api/v1/rbac/roles/${encodeURIComponent(roleId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(role),
+  })
+
+export const deleteRbacRole = (roleId, { permanent = false } = {}) =>
+  request(`/api/v1/rbac/roles/${encodeURIComponent(roleId)}${permanent ? '?permanent=true' : ''}`, {
+    method: 'DELETE',
+  })
+
+export const restoreRbacRole = (roleId) =>
+  request(`/api/v1/rbac/roles/${encodeURIComponent(roleId)}/restore`, {
+    method: 'POST',
+  })
 
 export const updateRbacRolePermissions = (roleId, permissionKeys) =>
   request(`/api/v1/rbac/roles/${encodeURIComponent(roleId)}/permissions`, {
@@ -104,6 +127,22 @@ export const createRbacPrincipal = (principal) =>
   request('/api/v1/rbac/principals', {
     method: 'POST',
     body: JSON.stringify(principal),
+  })
+
+export const updateRbacPrincipal = (principalRowId, payload) =>
+  request(`/api/v1/rbac/principals/${encodeURIComponent(principalRowId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+
+export const deleteRbacPrincipal = (principalRowId, { permanent = false } = {}) =>
+  request(`/api/v1/rbac/principals/${encodeURIComponent(principalRowId)}${permanent ? '?permanent=true' : ''}`, {
+    method: 'DELETE',
+  })
+
+export const restoreRbacPrincipal = (principalRowId) =>
+  request(`/api/v1/rbac/principals/${encodeURIComponent(principalRowId)}/restore`, {
+    method: 'POST',
   })
 
 export const assignRbacRole = (principalRowId, roleId) =>
@@ -118,7 +157,8 @@ export const replaceRbacRoles = (principalRowId, roleIds) =>
     body: JSON.stringify({ roleIds }),
   })
 
-export const getMailboxGrants = () => request('/api/v1/rbac/mailbox-grants')
+export const getMailboxGrants = ({ includeDeleted = false } = {}) =>
+  request(`/api/v1/rbac/mailbox-grants${includeDeleted ? '?include_deleted=true' : ''}`)
 
 export const createMailboxGrant = (grant) =>
   request('/api/v1/rbac/mailbox-grants', {
@@ -132,13 +172,40 @@ export const updateMailboxGrant = (grantId, updates) =>
     body: JSON.stringify(updates),
   })
 
+export const deleteMailboxGrant = (grantId, { permanent = false } = {}) =>
+  request(`/api/v1/rbac/mailbox-grants/${encodeURIComponent(grantId)}${permanent ? '?permanent=true' : ''}`, {
+    method: 'DELETE',
+  })
+
+export const restoreMailboxGrant = (grantId) =>
+  request(`/api/v1/rbac/mailbox-grants/${encodeURIComponent(grantId)}/restore`, {
+    method: 'POST',
+  })
+
 export const createLocalUser = (user) =>
   request('/api/v1/auth/direct/users', {
     method: 'POST',
     body: JSON.stringify(user),
   })
 
-export const getLocalUsers = () => request('/api/v1/auth/direct/users')
+export const getLocalUsers = ({ includeDeleted = false } = {}) =>
+  request(`/api/v1/auth/direct/users${includeDeleted ? '?include_deleted=true' : ''}`)
+
+export const updateLocalUser = (userId, payload) =>
+  request(`/api/v1/auth/direct/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+
+export const deleteLocalUser = (userId, { permanent = false } = {}) =>
+  request(`/api/v1/auth/direct/users/${encodeURIComponent(userId)}${permanent ? '?permanent=true' : ''}`, {
+    method: 'DELETE',
+  })
+
+export const restoreLocalUser = (userId) =>
+  request(`/api/v1/auth/direct/users/${encodeURIComponent(userId)}/restore`, {
+    method: 'POST',
+  })
 
 export const acknowledgeDelivery = (delivery) => request(`/api/v1/deliveries/${encodeURIComponent(delivery.id)}/ack`, {
   method: 'POST',

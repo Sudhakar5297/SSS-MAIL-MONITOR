@@ -17,6 +17,7 @@ import SettingsView from './components/SettingsView.jsx'
 import MailboxConnectorView from './components/MailboxConnectorView.jsx'
 import AccountSettingsView from './components/AccountSettingsView.jsx'
 import { acknowledgeDelivery, ApiError, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
+import { DEFAULT_TIMEZONE, formatAppDate, formatAppTime, setActiveTimezone } from './utils/emailTime.js'
 import { apiTokenRequest, entraReady, loginRequest } from './auth/entra.js'
 import {
   createFirstDirectAccount,
@@ -46,11 +47,11 @@ const isSafeOutlookUrl = (rawUrl) => {
 }
 
 const initialClientTime = Date.now()
-const timestamp = (value) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+const timestamp = (value) => formatAppTime(value, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
 const emptyDashboard = () => ({
   serverTime: new Date().toISOString(),
-  reportTimezone: 'UTC',
+  reportTimezone: DEFAULT_TIMEZONE,
   sourceMode: 'unconfigured',
   totalMailboxes: 0,
   receivedToday: 0,
@@ -113,6 +114,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
       })
       setNextCursor((current) => current ?? deliveryPage.nextCursor)
       setHistory(historyPage.items)
+      setActiveTimezone(nextDashboard.reportTimezone || DEFAULT_TIMEZONE)
       const serverTime = Date.parse(nextDashboard.serverTime)
       serverOffset.current = serverTime - Date.now()
       setNow(serverTime)
@@ -270,7 +272,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
             </div>
             <KpiStrip stats={stats} />
           </> : <>
-            <div className="page-intro"><div><span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'NO LIVE SOURCE' : dashboard.sourceMode === 'degraded' ? 'SOURCE ATTENTION' : 'LIVE API'}</span><h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1><p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p></div><div className="intro-time"><span className={`health-state ${dashboard.sourceMode === 'live' ? 'healthy' : 'warning'}`}><i /> {dashboard.sourceMode === 'unconfigured' ? 'No live source available' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}</span><b>{new Date(now).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · {dashboard.reportTimezone}</b></div></div>
+            <div className="page-intro"><div><span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'NO LIVE SOURCE' : dashboard.sourceMode === 'degraded' ? 'SOURCE ATTENTION' : 'LIVE API'}</span><h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1><p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p></div><div className="intro-time"><span className={`health-state ${dashboard.sourceMode === 'live' ? 'healthy' : 'warning'}`}><i /> {dashboard.sourceMode === 'unconfigured' ? 'No live source available' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}</span><b>{formatAppDate(now, { weekday: 'short', day: 'numeric', month: 'short' })} · {dashboard.reportTimezone}</b></div></div>
             {activeView !== 'mailboxes' && <KpiStrip stats={stats} />}
             {activeView === 'mailboxes' ? (
               <MailboxView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onConnect={dashboard.permissions?.canViewConnector ? () => setActiveView('connector') : undefined} onAcknowledge={acknowledge} onOpen={openOutlook} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} />

@@ -1,62 +1,767 @@
-/* Graphite and cobalt theme. Import after index.css. */
+/* ManageEngine-inspired Enterprise Operations Theme for SYSNET ONE. Import after index.css. */
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
 
 :root {
-  --ink: #111827;
-  --muted: #5f6b7a;
-  --line: #e3e6ea;
-  --canvas: #f4f5f7;
-  --chrome: #111827;
+  --ink: #0f172a;
+  --ink-secondary: #334155;
+  --muted: #64748b;
+  --line: #dfe6ef;
+  --line-soft: #edf2f7;
+  --canvas: #f2f5f9;
+  --chrome: #0f1c2e;
+  --chrome-sidebar: #142338;
+  --chrome-border: #223552;
   --accent: #2563eb;
   --accent-dark: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --success: #0f9d6e;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --shadow-sm: 0 1px 2px rgba(15, 28, 46, 0.05);
+  --shadow-md: 0 6px 18px rgba(15, 28, 46, 0.08);
+  --shadow-lg: 0 14px 34px rgba(15, 28, 46, 0.14);
 }
 
 body, #root, #root button, #root input, #root select, #root textarea {
-  font-family: 'IBM Plex Sans', 'Segoe UI', sans-serif;
+  font-family: 'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif;
 }
-body, #root .app-shell, #root .app-body, #root .main-content { background: var(--canvas); color: var(--ink); }
 
-/* Top bar and sidebar */
-#root .topbar { background: var(--chrome); border-bottom: 1px solid #252e3d; box-shadow: none; }
-#root .sidebar { background: var(--chrome); border-right: 1px solid #252e3d; }
-#root .sidebar-section-label { color: #7d899b; font-size: 11px; font-weight: 600; }
-#root .nav-item { color: #c5ccd8; border-radius: 6px; border: 0; }
-#root .nav-item:hover { background: #1f2937; color: #fff; }
-#root .nav-item.active { background: var(--accent); color: #fff; box-shadow: none; }
-#root .brand-mark { background: var(--accent); border: 0; color: #fff; }
-
-/* Page headings */
-#root .page-intro h1 { font-size: 26px; font-weight: 700; color: var(--ink); }
-#root .page-intro p, #root .panel-heading p { color: var(--muted); }
-#root .eyebrow { color: var(--accent); font-weight: 600; }
-
-/* Cards */
-#root .panel { background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: none; }
-#root .panel h2 { font-weight: 600; color: var(--ink); }
-
-/* Tables */
-#root .attention-table th, #root .connector-table-head {
-  background: #f8f9fb; color: var(--muted); font-size: 12px; font-weight: 600;
+body, #root .app-shell, #root .app-body, #root .main-content {
+  background: var(--canvas);
+  color: var(--ink);
 }
-#root .attention-table td, #root .connector-table-row { border-bottom: 1px solid var(--line); font-size: 13px; }
-#root .attention-table tbody tr:hover, #root .connector-table-row:hover { background: #f5f8ff; }
+
+/* Brand logo (Sysnet circular emblem) */
+#root .brand-mark.brand-logo-wrap,
+#root .signin-brand-mark.brand-logo-wrap,
+#root .signin-mobile-brand.brand-logo-wrap {
+  background: #ffffff;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  border-radius: 50%;
+  padding: 2px;
+  width: 32px;
+  height: 32px;
+  display: inline-grid;
+  place-items: center;
+  overflow: hidden;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+
+#root .signin-brand-mark.brand-logo-wrap {
+  width: 42px;
+  height: 42px;
+}
+
+#root .brand-logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  border-radius: 50%;
+}
+
+/* Top bar & Sidebar (ManageEngine enterprise dark chrome) */
+#root .topbar {
+  background: linear-gradient(90deg, var(--chrome) 0%, #13253e 100%);
+  border-bottom: 1px solid var(--chrome-border);
+  box-shadow: 0 2px 8px rgba(8, 17, 30, 0.18);
+}
+
+#root .sidebar {
+  background: var(--chrome-sidebar);
+  border-right: 1px solid var(--chrome-border);
+}
+
+#root .sidebar-section-label {
+  color: #7c93b2;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  text-transform: uppercase;
+}
+
+#root .nav-item {
+  color: #c7d5e8;
+  border-radius: 7px;
+  border: 0;
+  position: relative;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+
+#root .nav-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  transform: translateX(2px);
+}
+
+#root .nav-item.active {
+  background: linear-gradient(90deg, var(--accent) 0%, var(--accent-dark) 100%);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.35);
+}
+
+/* Page headers */
+#root .page-intro h1 {
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+#root .page-intro p,
+#root .panel-heading p {
+  color: var(--muted);
+}
+
+#root .eyebrow {
+  color: var(--accent);
+  font-weight: 700;
+  letter-spacing: 0.8px;
+}
+
+/* Elevated Interactive Cards & Panels */
+#root .panel {
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+#root .panel h2 {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+#root .kpi-card {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+#root .kpi-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: #bfd2ea;
+}
+
+#root .mailbox-card {
+  border-radius: 9px;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+#root .mailbox-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: #93c5fd;
+}
+
+#root .mailbox-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16), var(--shadow-sm);
+}
+
+#root .rbac-perm-card:hover:not(.readonly),
+#root .rbac-role-item-wrap:hover,
+#root .rbac-principal-grid button:hover {
+  border-color: #93c5fd;
+  box-shadow: var(--shadow-sm);
+}
+
+/* Popovers & Modals */
+#root .popover {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg);
+}
+
+#root .email-modal {
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+}
+
+/* Tables (ManageEngine compact crisp rows) */
+#root .attention-table th,
+#root .connector-table-head {
+  background: #f6f8fb;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  border-bottom: 1px solid var(--line);
+}
+
+#root .attention-table td,
+#root .connector-table-row {
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13px;
+  transition: background-color 0.12s ease;
+}
+
+#root .attention-table tbody tr:hover,
+#root .connector-table-row:hover {
+  background: #f5f9ff;
+}
 
 /* Form controls */
-#root input:not([type='checkbox']):not([type='radio']), #root select, #root textarea {
-  border: 1px solid #cdd2da; border-radius: 6px; background-color: #fff; color: var(--ink);
+#root input:not([type='checkbox']):not([type='radio']),
+#root select,
+#root textarea {
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background-color: #ffffff;
+  color: var(--ink);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-#root .history-search input, #root .history-search input:focus { border: 0; }
-#root input[type='checkbox'] { accent-color: var(--accent); }
-#root :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* Buttons */
-#root .rbac-save-button, #root .rbac-add-button, #root .settings-save-bar button,
-#root .connector-form-actions button:not(.secondary), #root .users-form-actions button[type='submit'] {
-  background: var(--accent); border: 1px solid var(--accent); color: #fff; border-radius: 6px; font-weight: 600;
+#root input:not([type='checkbox']):not([type='radio']):focus,
+#root select:focus,
+#root textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  outline: none;
 }
-#root .rbac-save-button:hover, #root .rbac-add-button:hover { background: var(--accent-dark); }
-#root .export-button { background: #fff; border: 1px solid #cdd2da; color: var(--ink); border-radius: 6px; }
-#root button:disabled { opacity: 0.5; cursor: not-allowed; }
 
-/* Tabs */
-#root .settings-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
+#root .history-search input,
+#root .history-search input:focus,
+#root .rbac-search-box input,
+#root .rbac-search-box input:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+#root input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+
+#root :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Interactive Buttons */
+#root button {
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.1s ease, box-shadow 0.14s ease;
+}
+
+#root button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+#root .rbac-save-button,
+#root .rbac-add-button,
+#root .settings-save-bar button,
+#root .connector-form-actions button:not(.secondary),
+#root .users-form-actions button[type='submit'],
+#root .ack-button {
+  background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
+  border: 1px solid #1d4ed8;
+  color: #ffffff;
+  border-radius: 7px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(29, 78, 216, 0.2);
+}
+
+#root .rbac-save-button:hover:not(:disabled),
+#root .rbac-add-button:hover:not(:disabled),
+#root .settings-save-bar button:hover:not(:disabled),
+#root .connector-form-actions button:not(.secondary):hover:not(:disabled),
+#root .users-form-actions button[type='submit']:hover:not(:disabled),
+#root .ack-button:hover:not(:disabled) {
+  background: linear-gradient(180deg, #1d4ed8 0%, #1e40af 100%);
+  box-shadow: 0 3px 8px rgba(29, 78, 216, 0.28);
+}
+
+#root .export-button {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: var(--ink-secondary);
+  border-radius: 7px;
+  font-weight: 600;
+}
+
+#root .export-button:hover:not(:disabled) {
+  background: #f8fafc;
+  border-color: #94a3b8;
+  color: var(--ink);
+}
+
+#root button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Sub-page Tabs (ManageEngine-style pill underline bar) */
+#root .settings-tabs {
+  gap: 6px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0;
+}
+
+#root .settings-tabs button {
+  border-radius: 7px 7px 0 0;
+  padding: 9px 14px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+#root .settings-tabs button:hover {
+  color: var(--ink);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+#root .settings-tabs button.active {
+  color: var(--accent);
+  background: #ffffff;
+  border-bottom-color: var(--accent);
+}
+
+/* Sticky bottom footer on all pages */
+#root .main-content {
+  display: flex;
+  flex-direction: column;
+}
+
+#root .main-inner {
+  width: 100%;
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+#root .app-footer {
+  margin-top: auto;
+  padding: 14px 2px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Professional notification badge */
+#root .notification-button {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+
+#root .notification-count {
+  position: absolute;
+  top: -4px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 2px solid var(--chrome);
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  box-shadow: 0 2px 5px rgba(239, 68, 68, 0.35);
+}
+
+/* Enterprise Auth Hero (Login & Forgot Password matching reference layout without seasonal background) */
+#root .auth-hero-screen {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 28px 24px;
+  background-color: #081528;
+  background-image:
+    radial-gradient(circle at 18% 22%, rgba(37, 99, 235, 0.24), transparent 45%),
+    radial-gradient(circle at 82% 78%, rgba(14, 165, 233, 0.16), transparent 42%),
+    linear-gradient(rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: auto, auto, 44px 44px, 44px 44px;
+  color: #f8fafc;
+}
+
+#root .auth-hero-container {
+  width: min(1120px, 100%);
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(360px, 440px);
+  align-items: center;
+  gap: 56px;
+}
+
+#root .auth-hero-copy {
+  display: grid;
+  gap: 20px;
+  align-content: center;
+}
+
+#root .auth-status-pill {
+  width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(15, 28, 46, 0.65);
+  backdrop-filter: blur(8px);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+#root .auth-status-pill i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22);
+}
+
+#root .auth-hero-copy h1 {
+  margin: 0;
+  font-size: clamp(2.4rem, 4.2vw, 3.35rem);
+  font-weight: 700;
+  line-height: 1.06;
+  letter-spacing: -0.03em;
+  color: #ffffff;
+}
+
+#root .auth-hero-copy h1 span {
+  display: block;
+  color: #38bdf8;
+}
+
+#root .auth-hero-copy p {
+  margin: 0;
+  max-width: 500px;
+  color: #cbd5e1;
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+#root .auth-feature-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+#root .auth-feature-pills span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 15px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(8px);
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+#root .auth-feature-pills svg {
+  color: #38bdf8;
+}
+
+#root .auth-card-column {
+  display: grid;
+  gap: 14px;
+}
+
+#root .auth-card {
+  background: #ffffff;
+  color: var(--ink);
+  border-radius: 18px;
+  padding: 32px 30px;
+  box-shadow: 0 24px 60px rgba(3, 10, 22, 0.45);
+  display: grid;
+  gap: 18px;
+}
+
+#root .auth-card-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding-bottom: 6px;
+}
+
+#root .auth-card-brand img {
+  width: 48px;
+  height: 48px;
+  object-fit: contain;
+  border-radius: 50%;
+}
+
+#root .auth-card-brand div {
+  display: grid;
+  line-height: 1.15;
+}
+
+#root .auth-card-brand b {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #b91c1c;
+}
+
+#root .auth-card-brand span {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #991b1b;
+}
+
+#root .auth-card-heading h2 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+#root .auth-card-heading p {
+  margin: 4px 0 0;
+  color: #64748b;
+  font-size: 13.5px;
+}
+
+#root .auth-form {
+  display: grid;
+  gap: 15px;
+}
+
+#root .auth-form label > span:first-child,
+#root .auth-label-row label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
+}
+
+#root .auth-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+#root .auth-label-row label {
+  margin-bottom: 0;
+}
+
+#root .auth-forgot-link,
+#root .auth-card-links button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: #0284c7;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#root .auth-forgot-link:hover,
+#root .auth-card-links button:hover {
+  text-decoration: underline;
+}
+
+#root .auth-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid #dbe4f0;
+  background: #edf3fc;
+  color: #64748b;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+#root .auth-input-wrap:focus-within {
+  border-color: #2563eb;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+#root .auth-input-wrap input,
+#root .auth-input-wrap input:focus {
+  flex: 1;
+  min-width: 0;
+  border: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  outline: none !important;
+  color: #0f172a;
+  font-size: 13.5px;
+}
+
+#root .auth-eye-btn {
+  border: 0;
+  background: transparent;
+  color: #64748b;
+  padding: 4px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+#root .auth-field-error {
+  display: block;
+  margin-top: 5px;
+  color: #dc2626;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+#root .auth-primary-btn {
+  height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: linear-gradient(90deg, #38bdf8 0%, #2563eb 100%);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+  box-shadow: 0 8px 20px rgba(37, 99, 235, 0.28);
+}
+
+#root .auth-primary-btn:hover:not(:disabled) {
+  background: linear-gradient(90deg, #0ea5e9 0%, #1d4ed8 100%);
+}
+
+#root .auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #94a3b8;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+#root .auth-divider span {
+  flex: 1;
+  height: 1px;
+  background: #e2e8f0;
+}
+
+#root .auth-divider em {
+  font-style: normal;
+}
+
+#root .auth-sso-btn {
+  height: 42px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 13.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  cursor: pointer;
+}
+
+#root .auth-sso-btn:hover:not(:disabled) {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+
+#root .auth-back-link {
+  width: fit-content;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: #475569;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#root .auth-back-link:hover {
+  color: #0f172a;
+}
+
+#root .auth-mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+#root .auth-mode-switch button {
+  height: 36px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+#root .auth-mode-switch button.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+#root .auth-setup-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#root .auth-setup-hint svg {
+  flex: 0 0 auto;
+  color: #2563eb;
+}
+
+#root .auth-card-links {
+  display: flex;
+  justify-content: center;
+}
+
+#root .auth-card-footer {
+  text-align: center;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  #root .auth-hero-container {
+    grid-template-columns: 1fr;
+    gap: 28px;
+    max-width: 460px;
+  }
+  #root .auth-hero-copy {
+    text-align: center;
+    justify-items: center;
+  }
+  #root .auth-feature-pills {
+    justify-content: center;
+  }
+}

@@ -57,6 +57,8 @@ class Mailbox(Base):
     ack_sla_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=900)
     supervisor_alert_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=600)
     alert_repeat_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    deleted_by: Mapped[str | None] = mapped_column(String(200))
     deliveries: Mapped[list["Delivery"]] = relationship(back_populates="mailbox")
     grants: Mapped[list["MailboxGrant"]] = relationship(back_populates="mailbox")
     sync_cursors: Mapped[list["GraphSyncCursor"]] = relationship(back_populates="mailbox")
@@ -120,6 +122,8 @@ class MailboxGrant(Base):
     can_export: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     can_configure: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    deleted_by: Mapped[str | None] = mapped_column(String(200))
 
     mailbox: Mapped[Mailbox] = relationship(back_populates="grants")
 
@@ -156,6 +160,8 @@ class RbacRole(Base):
     hierarchy_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    deleted_by: Mapped[str | None] = mapped_column(String(200))
 
 
 class RbacRolePermission(Base):
@@ -187,6 +193,8 @@ class RbacPrincipal(Base):
     email: Mapped[str] = mapped_column(String(254), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    deleted_by: Mapped[str | None] = mapped_column(String(200))
 
 
 class RbacUserRole(Base):
@@ -221,6 +229,8 @@ class LocalUser(Base):
     password_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    deleted_by: Mapped[str | None] = mapped_column(String(200))
 
 
 class ApplicationSetting(Base):

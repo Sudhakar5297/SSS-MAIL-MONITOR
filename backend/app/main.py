@@ -64,15 +64,18 @@ from .schemas import (
     ConnectorTestRequest,
     LocalLoginRequest,
     LocalUserCreateRequest,
+    LocalUserUpdateRequest,
     DirectBootstrapRequest,
     MailboxGrantCreateRequest,
     MailboxGrantUpdateRequest,
     PrincipalCreateRequest,
     PrincipalRoleRequest,
     PrincipalRolesUpdateRequest,
+    PrincipalUpdateRequest,
     ReopenRequest,
     RoleCreateRequest,
     RolePermissionRequest,
+    RoleUpdateRequest,
 )
 from .graph_sync import GraphClient, GraphSettings, GraphSyncError, run_worker
 from .workflow import WorkflowError, acknowledge_delivery, reopen_delivery
@@ -80,7 +83,7 @@ from .workflow import WorkflowError, acknowledge_delivery, reopen_delivery
 
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 try:
-    REPORT_TIMEZONE = ZoneInfo(os.getenv("REPORT_TIMEZONE", "UTC"))
+    REPORT_TIMEZONE = ZoneInfo(os.getenv("REPORT_TIMEZONE", "Asia/Singapore"))
 
     APPLICATION_SETTING_TYPES = {
         "connector.graph_application": ("text", 1, 1000),
@@ -396,10 +399,11 @@ def _require_application_permission(
     session: Session,
     user: dict,
     permission_key: str,
-) -> None:
+) -> ApplicationAccess:
     access = resolve_application_access(session, user)
     if not access.can(permission_key):
         raise WorkflowError(403, "permission_denied", "The account does not have this application permission.")
+    return access
 
 
 def _require_role_control(
@@ -472,17 +476,26 @@ def local_login(
         raise WorkflowError(404, "direct_auth_unavailable", "Direct sign-in is not enabled.")
     identifier = body.username.strip().casefold()
     local_user = session.scalar(
-        select(LocalUser).where(LocalUser.username == identifier)
+        select(LocalUser).where(
+            LocalUser.username == identifier,
+            LocalUser.deleted_at.is_(None),
+        )
     )
     if local_user is None:
         matching_principal = session.scalar(
             select(RbacPrincipal).where(
                 RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
                 func.lower(RbacPrincipal.email) == identifier,
+                RbacPrincipal.deleted_at.is_(None),
             )
         )
         if matching_principal is not None:
-            local_user = session.get(LocalUser, matching_principal.principal_id)
+            local_user = session.scalar(
+                select(LocalUser).where(
+                    LocalUser.id == matching_principal.principal_id,
+                    LocalUser.deleted_at.is_(None),
+                )
+            )
     if local_user is None:
         raise WorkflowError(401, "invalid_credentials", "Invalid username or password.")
     if not local_user.enabled:
@@ -636,21 +649,35 @@ def create_local_user(
     }
 
 
+def _require_permanent_delete_access(session: Session, user: dict) -> ApplicationAccess:
+    access = resolve_application_access(session, user)
+    if not access.is_admin_or_super:
+        raise WorkflowError(
+            403,
+            "permanent_delete_denied",
+            "Permanent delete is only allowed for Administrator and Super Administrator.",
+        )
+    return access
+
+
 @app.get("/api/v1/auth/direct/users")
 def list_local_users(
     session: Annotated[Session, Depends(get_db)],
     user: Annotated[dict, Depends(get_current_user)],
+    include_deleted: Annotated[bool, Query()] = False,
 ):
-    _require_application_permission(session, user, "rbac.manage")
-    local_users = session.scalars(
-        select(LocalUser).order_by(LocalUser.display_name)
-    ).all()
+    access = _require_application_permission(session, user, "rbac.manage")
+    show_deleted = include_deleted and access.is_admin_or_super
+    query = select(LocalUser).order_by(LocalUser.display_name)
+    if not show_deleted:
+        query = query.where(LocalUser.deleted_at.is_(None))
+    local_users = session.scalars(query).all()
     principals = session.scalars(
         select(RbacPrincipal).where(
             RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
             RbacPrincipal.principal_id.in_([item.id for item in local_users]),
         )
-    ).all()
+    ).all() if local_users else []
     principal_by_identity = {
         principal.principal_id: principal.id
         for principal in principals
@@ -659,44 +686,177 @@ def list_local_users(
         select(RbacUserRole).where(
             RbacUserRole.principal_id.in_(principal_by_identity.values())
         )
-    ).all()
+    ).all() if principal_by_identity else []
     roles_by_principal = {}
     for assignment in assignments:
         roles_by_principal.setdefault(assignment.principal_id, []).append(assignment.role_id)
     return {
+        "isAdminOrSuper": access.is_admin_or_super,
         "users": [
             {
                 "id": item.id,
                 "username": item.username,
                 "displayName": item.display_name,
                 "enabled": item.enabled,
+                "deletedAt": _iso(item.deleted_at),
+                "deletedBy": item.deleted_by,
                 "roleIds": roles_by_principal.get(
                     principal_by_identity.get(item.id),
                     [],
                 ),
             }
             for item in local_users
-        ]
+        ],
     }
+
+
+@app.patch("/api/v1/auth/direct/users/{user_id}")
+def update_local_user(
+    user_id: str,
+    body: LocalUserUpdateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = _require_application_permission(session, user, "rbac.manage")
+    local_user = session.get(LocalUser, user_id)
+    if local_user is None or local_user.deleted_at is not None:
+        raise WorkflowError(404, "user_not_found", "User not found.")
+
+    principal = session.scalar(
+        select(RbacPrincipal).where(
+            RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
+            RbacPrincipal.principal_id == local_user.id,
+        )
+    )
+    if body.displayName is not None:
+        clean_name = body.displayName.strip()
+        local_user.display_name = clean_name
+        if principal is not None:
+            principal.display_name = clean_name
+    if body.password is not None:
+        salt, password_hash = hash_local_password(body.password)
+        local_user.password_salt = salt
+        local_user.password_hash = password_hash
+    if body.enabled is not None:
+        local_user.enabled = body.enabled
+        if principal is not None:
+            principal.enabled = body.enabled
+    if body.roleId is not None and principal is not None:
+        role = session.get(RbacRole, body.roleId)
+        if role is None or not role.enabled or role.deleted_at is not None:
+            raise WorkflowError(404, "role_not_found", "The requested role was not found.")
+        if not access.can_manage_role(role.hierarchy_level):
+            raise WorkflowError(403, "role_control_denied", "The account cannot assign this role.")
+        existing_assignments = session.scalars(
+            select(RbacUserRole).where(RbacUserRole.principal_id == principal.id)
+        ).all()
+        for existing in existing_assignments:
+            existing_role = session.get(RbacRole, existing.role_id)
+            if existing_role and not access.can_manage_role(existing_role.hierarchy_level):
+                raise WorkflowError(403, "role_control_denied", "The account cannot modify this user's existing role.")
+        session.execute(delete(RbacUserRole).where(RbacUserRole.principal_id == principal.id))
+        session.add(RbacUserRole(
+            principal_id=principal.id,
+            role_id=role.id,
+            assigned_by=audit_actor(user),
+        ))
+    session.commit()
+    return {"id": local_user.id, "displayName": local_user.display_name, "enabled": local_user.enabled}
+
+
+@app.delete("/api/v1/auth/direct/users/{user_id}")
+def delete_local_user(
+    user_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    permanent: Annotated[bool, Query()] = False,
+):
+    _require_application_permission(session, user, "rbac.manage")
+    local_user = session.get(LocalUser, user_id)
+    if local_user is None:
+        raise WorkflowError(404, "user_not_found", "User not found.")
+    if local_user.id == user["oid"]:
+        raise WorkflowError(409, "cannot_delete_self", "You cannot delete the currently signed-in account.")
+
+    principal = session.scalar(
+        select(RbacPrincipal).where(
+            RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
+            RbacPrincipal.principal_id == local_user.id,
+        )
+    )
+    if permanent:
+        _require_permanent_delete_access(session, user)
+        if principal is not None:
+            session.execute(delete(RbacUserRole).where(RbacUserRole.principal_id == principal.id))
+            session.delete(principal)
+        session.delete(local_user)
+        session.commit()
+        return {"id": user_id, "deleted": True, "permanent": True}
+
+    now = utc_now()
+    actor = audit_actor(user)
+    local_user.deleted_at = now
+    local_user.deleted_by = actor
+    local_user.enabled = False
+    if principal is not None:
+        principal.deleted_at = now
+        principal.deleted_by = actor
+        principal.enabled = False
+    session.commit()
+    return {"id": user_id, "deleted": True, "permanent": False}
+
+
+@app.post("/api/v1/auth/direct/users/{user_id}/restore")
+def restore_local_user(
+    user_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_permanent_delete_access(session, user)
+    local_user = session.get(LocalUser, user_id)
+    if local_user is None:
+        raise WorkflowError(404, "user_not_found", "User not found.")
+    local_user.deleted_at = None
+    local_user.deleted_by = None
+    local_user.enabled = True
+    principal = session.scalar(
+        select(RbacPrincipal).where(
+            RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
+            RbacPrincipal.principal_id == local_user.id,
+        )
+    )
+    if principal is not None:
+        principal.deleted_at = None
+        principal.deleted_by = None
+        principal.enabled = True
+    session.commit()
+    return {"id": user_id, "restored": True}
 
 
 @app.get("/api/v1/connectors/status")
 def connector_status(
     session: Annotated[Session, Depends(get_db)],
     user: Annotated[dict, Depends(get_current_user)],
+    include_deleted: Annotated[bool, Query()] = False,
 ):
-    _require_application_permission(session, user, "connector.view")
+    access = _require_application_permission(session, user, "connector.view")
+    show_deleted = include_deleted and access.is_admin_or_super
     values = _worker_environment()
-    cursors = session.scalars(
+    query = (
         select(GraphSyncCursor)
+        .join(Mailbox, Mailbox.id == GraphSyncCursor.mailbox_id)
         .options(joinedload(GraphSyncCursor.mailbox))
         .order_by(GraphSyncCursor.folder_name)
-    ).all()
+    )
+    if not show_deleted:
+        query = query.where(Mailbox.deleted_at.is_(None))
+    cursors = session.scalars(query).all()
     try:
         poll_interval = int(values.get("GRAPH_POLL_INTERVAL_SECONDS", "60"))
     except ValueError:
         poll_interval = 60
     return {
+        "isAdminOrSuper": access.is_admin_or_super,
         "credentials": {
             "tenantId": values.get("GRAPH_TENANT_ID", ""),
             "clientId": values.get("GRAPH_CLIENT_ID", ""),
@@ -717,8 +877,13 @@ def connector_status(
                 "folderName": cursor.folder_name,
                 "enabled": cursor.enabled and cursor.mailbox.enabled,
                 "healthStatus": cursor.mailbox.health_status,
+                "acknowledgementMinutes": max(1, cursor.mailbox.ack_sla_seconds // 60),
+                "supervisorAlertMinutes": max(1, cursor.mailbox.supervisor_alert_seconds // 60),
+                "repeatMinutes": max(1, cursor.mailbox.alert_repeat_seconds // 60),
                 "lastSuccessfulSyncAt": _iso(cursor.last_successful_sync_at),
                 "lastError": cursor.last_error,
+                "deletedAt": _iso(cursor.mailbox.deleted_at),
+                "deletedBy": cursor.mailbox.deleted_by,
             }
             for cursor in cursors
         ],
@@ -891,21 +1056,42 @@ def update_connector_mailbox(
 ):
     _require_application_permission(session, user, "connector.configure")
     mailbox = session.get(Mailbox, mailbox_id)
-    if mailbox is None:
+    if mailbox is None or mailbox.deleted_at is not None:
         raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
-    mailbox.enabled = body.enabled
-    if not body.enabled:
-        mailbox.health_status = "disabled"
-    elif mailbox.health_status == "disabled":
-        mailbox.health_status = "not_configured"
-    cursors = session.scalars(
-        select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
-    ).all()
-    for cursor in cursors:
-        cursor.enabled = body.enabled
+    if body.name is not None:
+        mailbox.name = body.name.strip()
+    if body.category is not None:
+        if body.category not in {
+            "Helpdesk",
+            "Website Sales",
+            "Critical Monitoring",
+            "Other Monitoring",
+            "Shared / General",
+        }:
+            raise WorkflowError(422, "invalid_category", "The mailbox category is invalid.")
+        mailbox.category = body.category
+    if body.acknowledgementMinutes is not None:
+        mailbox.ack_sla_seconds = body.acknowledgementMinutes * 60
+    if body.supervisorAlertMinutes is not None:
+        mailbox.supervisor_alert_seconds = body.supervisorAlertMinutes * 60
+    if body.repeatMinutes is not None:
+        mailbox.alert_repeat_seconds = body.repeatMinutes * 60
+    if body.enabled is not None:
+        mailbox.enabled = body.enabled
+        if not body.enabled:
+            mailbox.health_status = "disabled"
+        elif mailbox.health_status == "disabled":
+            mailbox.health_status = "not_configured"
+        cursors = session.scalars(
+            select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
+        ).all()
+        for cursor in cursors:
+            cursor.enabled = body.enabled
     session.commit()
     return {
         "id": mailbox.id,
+        "name": mailbox.name,
+        "category": mailbox.category,
         "enabled": mailbox.enabled,
         "healthStatus": mailbox.health_status,
     }
@@ -916,23 +1102,68 @@ def delete_connector_mailbox(
     mailbox_id: str,
     session: Annotated[Session, Depends(get_db)],
     user: Annotated[dict, Depends(get_current_user)],
+    permanent: Annotated[bool, Query()] = False,
 ):
     _require_application_permission(session, user, "connector.configure")
     mailbox = session.get(Mailbox, mailbox_id)
     if mailbox is None:
         raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
-    delivery_ids = select(Delivery.id).where(Delivery.mailbox_id == mailbox_id)
-    session.execute(delete(AlertSchedule).where(AlertSchedule.delivery_id.in_(delivery_ids)))
-    session.execute(delete(AuditEvent).where(AuditEvent.delivery_id.in_(delivery_ids)))
-    session.execute(delete(Delivery).where(Delivery.mailbox_id == mailbox_id))
-    session.execute(delete(MailboxGrant).where(MailboxGrant.mailbox_id == mailbox_id))
-    session.execute(delete(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id))
-    session.delete(mailbox)
+    if permanent:
+        _require_permanent_delete_access(session, user)
+        delivery_ids = select(Delivery.id).where(Delivery.mailbox_id == mailbox_id)
+        session.execute(delete(AlertSchedule).where(AlertSchedule.delivery_id.in_(delivery_ids)))
+        session.execute(delete(AuditEvent).where(AuditEvent.delivery_id.in_(delivery_ids)))
+        session.execute(delete(Delivery).where(Delivery.mailbox_id == mailbox_id))
+        session.execute(delete(MailboxGrant).where(MailboxGrant.mailbox_id == mailbox_id))
+        session.execute(delete(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id))
+        session.delete(mailbox)
+        session.commit()
+        return {
+            "id": mailbox_id,
+            "removed": True,
+            "permanent": True,
+        }
+
+    now = utc_now()
+    mailbox.deleted_at = now
+    mailbox.deleted_by = audit_actor(user)
+    mailbox.enabled = False
+    mailbox.health_status = "disabled"
+    cursors = session.scalars(
+        select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
+    ).all()
+    for cursor in cursors:
+        cursor.enabled = False
     session.commit()
     return {
         "id": mailbox_id,
         "removed": True,
+        "permanent": False,
     }
+
+
+@app.post("/api/v1/connectors/mailboxes/{mailbox_id}/restore")
+def restore_connector_mailbox(
+    mailbox_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_permanent_delete_access(session, user)
+    mailbox = session.get(Mailbox, mailbox_id)
+    if mailbox is None:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    mailbox.deleted_at = None
+    mailbox.deleted_by = None
+    mailbox.enabled = True
+    if mailbox.health_status == "disabled":
+        mailbox.health_status = "not_configured"
+    cursors = session.scalars(
+        select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
+    ).all()
+    for cursor in cursors:
+        cursor.enabled = True
+    session.commit()
+    return {"id": mailbox_id, "restored": True}
 
 
 @app.get("/api/v1/settings")
@@ -1006,6 +1237,7 @@ def update_application_settings(
 def rbac_catalog(
     session: Annotated[Session, Depends(get_db)],
     user: Annotated[dict, Depends(get_current_user)],
+    include_deleted: Annotated[bool, Query()] = False,
 ):
     access = resolve_application_access(session, user)
     if not access.can("rbac.manage"):
@@ -1014,15 +1246,17 @@ def rbac_catalog(
             "permission_denied",
             "The account cannot manage access.",
         )
+    show_deleted = include_deleted and access.is_admin_or_super
     permissions = session.scalars(
         select(RbacPermission).where(RbacPermission.enabled.is_(True)).order_by(
             RbacPermission.feature,
             RbacPermission.name,
         )
     ).all()
-    roles = session.scalars(
-        select(RbacRole).where(RbacRole.enabled.is_(True)).order_by(RbacRole.name)
-    ).all()
+    roles_query = select(RbacRole).where(RbacRole.enabled.is_(True)).order_by(RbacRole.name)
+    if not show_deleted:
+        roles_query = roles_query.where(RbacRole.deleted_at.is_(None))
+    roles = session.scalars(roles_query).all()
     role_permission_rows = session.execute(
         select(RbacRolePermission.role_id, RbacPermission.key)
         .join(RbacPermission, RbacPermission.id == RbacRolePermission.permission_id)
@@ -1030,11 +1264,13 @@ def rbac_catalog(
     role_permissions = {}
     for role_id, key in role_permission_rows:
         role_permissions.setdefault(role_id, []).append(key)
-    principals = session.scalars(
-        select(RbacPrincipal).where(RbacPrincipal.enabled.is_(True)).order_by(
-            RbacPrincipal.display_name
+    principals_query = select(RbacPrincipal).order_by(RbacPrincipal.display_name)
+    if not show_deleted:
+        principals_query = principals_query.where(
+            RbacPrincipal.enabled.is_(True),
+            RbacPrincipal.deleted_at.is_(None),
         )
-    ).all()
+    principals = session.scalars(principals_query).all()
     assignments = session.execute(
         select(RbacUserRole.principal_id, RbacUserRole.role_id)
     ).all()
@@ -1061,6 +1297,8 @@ def rbac_catalog(
                 "isSystem": role.is_system,
                 "hierarchyLevel": role.hierarchy_level,
                 "controllable": access.can_manage_role(role.hierarchy_level),
+                "deletedAt": _iso(role.deleted_at),
+                "deletedBy": role.deleted_by,
                 "permissionKeys": role_permissions.get(role.id, []),
             }
             for role in roles
@@ -1072,12 +1310,16 @@ def rbac_catalog(
                 "principalId": principal.principal_id,
                 "displayName": principal.display_name,
                 "email": principal.email,
+                "enabled": principal.enabled,
+                "deletedAt": _iso(principal.deleted_at),
+                "deletedBy": principal.deleted_by,
                 "roleIds": principal_roles.get(principal.id, []),
             }
             for principal in principals
         ],
         "currentRoleLevel": access.highest_role_level,
         "isSuperAdministrator": access.is_super_administrator,
+        "isAdminOrSuper": access.is_admin_or_super,
         "canCreateRoles": access.can_manage_role(50),
     }
 
@@ -1163,6 +1405,76 @@ def update_rbac_role_permissions(
     return {"id": role_id, "permissionKeys": body.permissionKeys}
 
 
+@app.patch("/api/v1/rbac/roles/{role_id}")
+def update_rbac_role(
+    role_id: str,
+    body: RoleUpdateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    role = session.get(RbacRole, role_id)
+    if role is None or role.deleted_at is not None:
+        raise WorkflowError(404, "role_not_found", "Role not found.")
+    if not access.can_manage_role(role.hierarchy_level):
+        raise WorkflowError(403, "role_control_denied", "The account cannot modify this role.")
+    clean_name = body.name.strip()
+    if not clean_name:
+        raise WorkflowError(422, "role_name_required", "A role name is required.")
+    role.name = clean_name
+    role.description = body.description.strip()
+    if body.permissionKeys is not None:
+        _replace_role_permissions(session, role_id, body.permissionKeys, actor_access=access)
+    session.commit()
+    return {"id": role.id, "name": role.name, "description": role.description}
+
+
+@app.delete("/api/v1/rbac/roles/{role_id}")
+def delete_rbac_role(
+    role_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    permanent: Annotated[bool, Query()] = False,
+):
+    access = resolve_application_access(session, user)
+    role = session.get(RbacRole, role_id)
+    if role is None:
+        raise WorkflowError(404, "role_not_found", "Role not found.")
+    if role.is_system:
+        raise WorkflowError(409, "system_role_protected", "System roles cannot be deleted.")
+    if not access.can_manage_role(role.hierarchy_level):
+        raise WorkflowError(403, "role_control_denied", "The account cannot delete this role.")
+    if permanent:
+        _require_permanent_delete_access(session, user)
+        session.execute(delete(RbacUserRole).where(RbacUserRole.role_id == role_id))
+        session.execute(delete(RbacRolePermission).where(RbacRolePermission.role_id == role_id))
+        session.delete(role)
+        session.commit()
+        return {"id": role_id, "deleted": True, "permanent": True}
+    role.deleted_at = utc_now()
+    role.deleted_by = audit_actor(user)
+    role.enabled = False
+    session.commit()
+    return {"id": role_id, "deleted": True, "permanent": False}
+
+
+@app.post("/api/v1/rbac/roles/{role_id}/restore")
+def restore_rbac_role(
+    role_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_permanent_delete_access(session, user)
+    role = session.get(RbacRole, role_id)
+    if role is None:
+        raise WorkflowError(404, "role_not_found", "Role not found.")
+    role.deleted_at = None
+    role.deleted_by = None
+    role.enabled = True
+    session.commit()
+    return {"id": role_id, "restored": True}
+
+
 @app.post("/api/v1/rbac/principals")
 def create_rbac_principal(
     body: PrincipalCreateRequest,
@@ -1184,6 +1496,70 @@ def create_rbac_principal(
         session.rollback()
         raise WorkflowError(409, "principal_exists", "The principal already exists.") from error
     return {"id": principal.id, "displayName": principal.display_name}
+
+
+@app.patch("/api/v1/rbac/principals/{principal_row_id}")
+def update_rbac_principal(
+    principal_row_id: str,
+    body: PrincipalUpdateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "rbac.manage")
+    principal = session.get(RbacPrincipal, principal_row_id)
+    if principal is None or principal.deleted_at is not None:
+        raise WorkflowError(404, "principal_not_found", "Principal not found.")
+    if body.displayName is not None:
+        principal.display_name = body.displayName.strip()
+    if body.email is not None:
+        principal.email = body.email.strip()
+    if body.enabled is not None:
+        principal.enabled = body.enabled
+    session.commit()
+    return {"id": principal.id, "displayName": principal.display_name, "email": principal.email, "enabled": principal.enabled}
+
+
+@app.delete("/api/v1/rbac/principals/{principal_row_id}")
+def delete_rbac_principal(
+    principal_row_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    permanent: Annotated[bool, Query()] = False,
+):
+    _require_application_permission(session, user, "rbac.manage")
+    principal = session.get(RbacPrincipal, principal_row_id)
+    if principal is None:
+        raise WorkflowError(404, "principal_not_found", "Principal not found.")
+    if principal.principal_id == user["oid"] and principal.tenant_id == user["tid"]:
+        raise WorkflowError(409, "cannot_delete_self", "You cannot delete the currently signed-in account.")
+    if permanent:
+        _require_permanent_delete_access(session, user)
+        session.execute(delete(RbacUserRole).where(RbacUserRole.principal_id == principal_row_id))
+        session.delete(principal)
+        session.commit()
+        return {"id": principal_row_id, "deleted": True, "permanent": True}
+    principal.deleted_at = utc_now()
+    principal.deleted_by = audit_actor(user)
+    principal.enabled = False
+    session.commit()
+    return {"id": principal_row_id, "deleted": True, "permanent": False}
+
+
+@app.post("/api/v1/rbac/principals/{principal_row_id}/restore")
+def restore_rbac_principal(
+    principal_row_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_permanent_delete_access(session, user)
+    principal = session.get(RbacPrincipal, principal_row_id)
+    if principal is None:
+        raise WorkflowError(404, "principal_not_found", "Principal not found.")
+    principal.deleted_at = None
+    principal.deleted_by = None
+    principal.enabled = True
+    session.commit()
+    return {"id": principal_row_id, "restored": True}
 
 
 @app.post("/api/v1/rbac/principals/{principal_row_id}/roles")
@@ -1286,15 +1662,23 @@ def replace_rbac_roles(
 def list_mailbox_grants(
     session: Annotated[Session, Depends(get_db)],
     user: Annotated[dict, Depends(get_current_user)],
+    include_deleted: Annotated[bool, Query()] = False,
 ):
-    _require_application_permission(session, user, "rbac.manage")
-    grants = session.scalars(
+    access = _require_application_permission(session, user, "rbac.manage")
+    show_deleted = include_deleted and access.is_admin_or_super
+    grants_query = (
         select(MailboxGrant)
         .options(joinedload(MailboxGrant.mailbox))
         .order_by(MailboxGrant.mailbox_id, MailboxGrant.principal_id)
+    )
+    if not show_deleted:
+        grants_query = grants_query.where(MailboxGrant.deleted_at.is_(None))
+    grants = session.scalars(grants_query).all()
+    mailboxes = session.scalars(
+        select(Mailbox).where(Mailbox.deleted_at.is_(None)).order_by(Mailbox.name)
     ).all()
-    mailboxes = session.scalars(select(Mailbox).order_by(Mailbox.name)).all()
     return {
+        "isAdminOrSuper": access.is_admin_or_super,
         "grants": [
             {
                 "id": grant.id,
@@ -1311,6 +1695,8 @@ def list_mailbox_grants(
                 "canExport": grant.can_export,
                 "canConfigure": grant.can_configure,
                 "enabled": grant.enabled,
+                "deletedAt": _iso(grant.deleted_at),
+                "deletedBy": grant.deleted_by,
             }
             for grant in grants
         ],
@@ -1365,8 +1751,12 @@ def update_mailbox_grant(
 ):
     _require_application_permission(session, user, "rbac.manage")
     grant = session.get(MailboxGrant, grant_id)
-    if grant is None:
+    if grant is None or grant.deleted_at is not None:
         raise WorkflowError(404, "grant_not_found", "Mailbox grant not found.")
+    if body.role is not None:
+        if body.role not in {"engineer", "supervisor", "admin", "management_tv"}:
+            raise WorkflowError(422, "invalid_role", "role must be engineer, supervisor, admin, or management_tv.")
+        grant.role = body.role
     if body.enabled is not None:
         grant.enabled = body.enabled
     if body.canViewMail is not None:
@@ -1381,6 +1771,46 @@ def update_mailbox_grant(
         grant.can_configure = body.canConfigure
     session.commit()
     return {"id": grant.id, "enabled": grant.enabled}
+
+
+@app.delete("/api/v1/rbac/mailbox-grants/{grant_id}")
+def delete_mailbox_grant(
+    grant_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    permanent: Annotated[bool, Query()] = False,
+):
+    _require_application_permission(session, user, "rbac.manage")
+    grant = session.get(MailboxGrant, grant_id)
+    if grant is None:
+        raise WorkflowError(404, "grant_not_found", "Mailbox grant not found.")
+    if permanent:
+        _require_permanent_delete_access(session, user)
+        session.delete(grant)
+        session.commit()
+        return {"id": grant_id, "deleted": True, "permanent": True}
+    grant.deleted_at = utc_now()
+    grant.deleted_by = audit_actor(user)
+    grant.enabled = False
+    session.commit()
+    return {"id": grant_id, "deleted": True, "permanent": False}
+
+
+@app.post("/api/v1/rbac/mailbox-grants/{grant_id}/restore")
+def restore_mailbox_grant(
+    grant_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_permanent_delete_access(session, user)
+    grant = session.get(MailboxGrant, grant_id)
+    if grant is None:
+        raise WorkflowError(404, "grant_not_found", "Mailbox grant not found.")
+    grant.deleted_at = None
+    grant.deleted_by = None
+    grant.enabled = True
+    session.commit()
+    return {"id": grant_id, "restored": True}
 
 
 @app.get("/api/v1/dashboard")
@@ -1401,7 +1831,7 @@ def dashboard(
     now = utc_now()
     visible_mailboxes = scope.view_ids
     mailboxes = session.scalars(
-        select(Mailbox).where(Mailbox.id.in_(visible_mailboxes)).order_by(Mailbox.name)
+        select(Mailbox).where(Mailbox.id.in_(visible_mailboxes), Mailbox.deleted_at.is_(None)).order_by(Mailbox.name)
     ).all() if visible_mailboxes else []
     report_timezone = _report_timezone(session)
     mailbox_data = [
@@ -1499,7 +1929,7 @@ def list_mailboxes(
     now = utc_now()
     report_timezone = _report_timezone(session)
     mailboxes = session.scalars(
-        select(Mailbox).where(Mailbox.id.in_(mailbox_ids)).order_by(Mailbox.name)
+        select(Mailbox).where(Mailbox.id.in_(mailbox_ids), Mailbox.deleted_at.is_(None)).order_by(Mailbox.name)
     ).all()
     return {
         "items": [

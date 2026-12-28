@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowDownAZ, Check, CircleAlert, Mail, Search, SlidersHorizontal, Unplug } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { formatAppTime } from '../utils/emailTime.js'
 
 const categories = ['All', 'Helpdesk', 'Website Sales', 'Critical Monitoring', 'Other Monitoring', 'Shared / General']
 const statusFilters = [
@@ -75,7 +76,7 @@ export default function MailboxGrid({ mailboxes, selectedId, onSelect }) {
           <span className="mailbox-name">{mailbox.name}</span>
           <span className="mailbox-email">{mailbox.email}</span>
           <div className="mailbox-card-foot"><span>{mailbox.category}</span><span className={`mail-count ${status}`}>{mailbox.pendingCount} pending{mailbox.overdueCount ? ` · ${mailbox.overdueCount} overdue` : ''}</span></div>
-          <div className="mailbox-health-line">{mailbox.healthStatus === 'healthy' ? `Last sync ${mailbox.lastSuccessfulSyncAt ? new Date(mailbox.lastSuccessfulSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'not reported'}` : <><AlertTriangle size={10} /> {mailbox.healthStatus === 'error' ? 'Provider sync failed' : 'Provider connection not configured'}</>}</div>
+          <div className="mailbox-health-line">{mailbox.healthStatus === 'healthy' ? `Last sync ${mailbox.lastSuccessfulSyncAt ? formatAppTime(mailbox.lastSuccessfulSyncAt, { hour: '2-digit', minute: '2-digit' }) : 'not reported'}` : <><AlertTriangle size={10} /> {mailbox.healthStatus === 'error' ? 'Provider sync failed' : 'Provider connection not configured'}</>}</div>
         </button>
       })}
       {filtered.length === 0 && <div className="empty-state">No mailboxes match these filters.</div>}

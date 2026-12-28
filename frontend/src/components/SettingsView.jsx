@@ -14,6 +14,19 @@ import {
   getApplicationSettings,
   updateApplicationSettings,
 } from '../api/mailMonitor.js'
+import { setActiveTimezone } from '../utils/emailTime.js'
+
+const TIMEZONE_OPTIONS = [
+  ['Asia/Singapore', 'Asia/Singapore (SGT, UTC+8)'],
+  ['UTC', 'UTC (Coordinated Universal Time)'],
+  ['Asia/Kuala_Lumpur', 'Asia/Kuala_Lumpur (MYT, UTC+8)'],
+  ['Asia/Tokyo', 'Asia/Tokyo (JST, UTC+9)'],
+  ['Asia/Kolkata', 'Asia/Kolkata (IST, UTC+5:30)'],
+  ['Asia/Dubai', 'Asia/Dubai (GST, UTC+4)'],
+  ['Europe/London', 'Europe/London (GMT/BST)'],
+  ['America/New_York', 'America/New_York (EST/EDT)'],
+  ['Australia/Sydney', 'Australia/Sydney (AEST/AEDT)'],
+]
 
 const status = (ready, readyText = 'Configured', pendingText = 'Required') => (
   <span className={`config-status ${ready ? 'ready' : 'pending'}`}>
@@ -108,6 +121,7 @@ function ApplicationSettings({ dashboard }) {
       setSettings(response.settings)
       setDraft(response.settings)
       setCanConfigure(response.canConfigure)
+      setActiveTimezone(response.settings['policy.reporting_timezone'])
       setSaved(true)
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to save application settings.')
@@ -146,7 +160,22 @@ function ApplicationSettings({ dashboard }) {
             <SettingField label="Acknowledgement threshold" settingKey="policy.acknowledgement_minutes" draft={draft} onChange={changeSetting} type="number" suffix="minutes" />
             <SettingField label="Supervisor alert" settingKey="policy.supervisor_alert_minutes" draft={draft} onChange={changeSetting} type="number" suffix="minutes" />
             <SettingField label="Repeat interval" settingKey="policy.repeat_minutes" draft={draft} onChange={changeSetting} type="number" suffix="minutes" />
-            <SettingField label="Reporting timezone" settingKey="policy.reporting_timezone" draft={draft} onChange={changeSetting} />
+            <label className="settings-edit-field">
+              <span>Reporting timezone</span>
+              <span className="settings-edit-input">
+                <select
+                  value={draft['policy.reporting_timezone'] ?? 'Asia/Singapore'}
+                  onChange={(event) => changeSetting('policy.reporting_timezone', event.target.value)}
+                >
+                  {draft['policy.reporting_timezone'] && !TIMEZONE_OPTIONS.some(([tz]) => tz === draft['policy.reporting_timezone']) && (
+                    <option value={draft['policy.reporting_timezone']}>{draft['policy.reporting_timezone']}</option>
+                  )}
+                  {TIMEZONE_OPTIONS.map(([tz, label]) => (
+                    <option key={tz} value={tz}>{label}</option>
+                  ))}
+                </select>
+              </span>
+            </label>
           </div>
         </div>
       </article>

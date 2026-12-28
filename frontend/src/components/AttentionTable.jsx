@@ -1,7 +1,8 @@
 import { Check, Clock3, Search } from 'lucide-react'
 import { useState } from 'react'
+import { formatAppDateTime } from '../utils/emailTime.js'
 
-const dateTime = (timestamp) => new Date(timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const dateTime = (timestamp) => formatAppDateTime(timestamp, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
 export default function AttentionTable({ rows, now, onAcknowledge, acknowledgingIds = [], mailboxPermissions = {}, title = 'Emails requiring attention (all mailboxes)', subtitle = 'Unacknowledged emails sorted by overdue status and received time', hasMore = false, onLoadMore }) {
   const [query, setQuery] = useState('')
