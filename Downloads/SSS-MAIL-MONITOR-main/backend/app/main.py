@@ -1,0 +1,1724 @@
+import base64
+import binascii
+from contextlib import asynccontextmanager
+from datetime import datetime, time, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import threading
+from typing import Annotated
+from uuid import NAMESPACE_URL, uuid4, uuid5
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from dotenv import dotenv_values
+from sqlalchemy import and_, case, delete, func, or_, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
+
+from .authorization import (
+    ApplicationAccess,
+    MailboxAccess,
+    resolve_application_access,
+    resolve_effective_mailbox_access,
+    resolve_mailbox_access,
+)
+from .auth import (
+    LOCAL_TENANT_ID,
+    audit_actor,
+    get_auth_mode,
+    get_entra_settings,
+    get_direct_auth_settings,
+    get_current_user,
+    hash_local_password,
+    issue_local_access_token_for_identity,
+    verify_local_password,
+)
+from .database import engine, get_db
+from .models import (
+    AlertSchedule,
+    ApplicationSetting,
+    AuditEvent,
+    Delivery,
+    GraphSyncCursor,
+    LocalUser,
+    Mailbox,
+    MailboxGrant,
+    RbacPermission,
+    RbacPrincipal,
+    RbacRole,
+    RbacRolePermission,
+    RbacUserRole,
+    utc_now,
+)
+from .schemas import (
+    AcknowledgeRequest,
+    ApplicationSettingsRequest,
+    ConnectorCredentialsRequest,
+    ConnectorMailboxRequest,
+    ConnectorMailboxUpdateRequest,
+    ConnectorTestRequest,
+    LocalLoginRequest,
+    LocalUserCreateRequest,
+    DirectBootstrapRequest,
+    MailboxGrantCreateRequest,
+    MailboxGrantUpdateRequest,
+    PrincipalCreateRequest,
+    PrincipalRoleRequest,
+    PrincipalRolesUpdateRequest,
+    ReopenRequest,
+    RoleCreateRequest,
+    RolePermissionRequest,
+)
+from .graph_sync import GraphClient, GraphSettings, GraphSyncError, run_worker
+from .workflow import WorkflowError, acknowledge_delivery, reopen_delivery
+
+
+APP_ENV = os.getenv("APP_ENV", "development").lower()
+try:
+    REPORT_TIMEZONE = ZoneInfo(os.getenv("REPORT_TIMEZONE", "UTC"))
+
+    APPLICATION_SETTING_TYPES = {
+        "connector.graph_application": ("text", 1, 1000),
+        "connector.required_permission": ("text", 1, 1000),
+        "connector.exchange_rbac": ("text", 1, 1000),
+        "policy.acknowledgement_minutes": ("integer", 1, 1440),
+        "policy.supervisor_alert_minutes": ("integer", 1, 1440),
+        "policy.repeat_minutes": ("integer", 1, 1440),
+        "policy.reporting_timezone": ("text", 1, 100),
+        "alerts.channel": ("text", 1, 100),
+        "alerts.recipients": ("text", 1, 1000),
+        "alerts.retry_policy": ("text", 1, 1000),
+        "retention.delivery_days": ("integer", 1, 3650),
+        "retention.audit_days": ("integer", 1, 3650),
+        "retention.technical_log_days": ("integer", 1, 3650),
+        "backup.rpo_hours": ("integer", 1, 8760),
+        "backup.rto_hours": ("integer", 1, 8760),
+        "security.message_content": ("text", 1, 1000),
+        "security.secret_storage": ("text", 1, 1000),
+        "security.outlook_actions": ("text", 1, 1000),
+        "security.tv_mode": ("text", 1, 1000),
+    }
+
+    WORKER_ENV_PATH = Path(__file__).resolve().parents[1] / ".env.worker"
+
+
+    def _worker_environment() -> dict[str, str]:
+        values = dotenv_values(WORKER_ENV_PATH)
+        return {
+            key: str(value)
+            for key, value in values.items()
+            if value is not None
+        }
+
+
+    def _write_worker_environment(values: dict[str, str]) -> None:
+        existing = _worker_environment()
+        existing.update(values)
+        database_url = existing.get("DATABASE_URL") or os.getenv("DATABASE_URL")
+        if database_url:
+            existing["DATABASE_URL"] = database_url
+        lines = [
+            f"{key}={json.dumps(value)}"
+            for key, value in sorted(existing.items())
+        ]
+        WORKER_ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+    def _graph_settings_from_worker() -> GraphSettings:
+        values = _worker_environment()
+        tenant_id = values.get("GRAPH_TENANT_ID", "").strip()
+        client_id = values.get("GRAPH_CLIENT_ID", "").strip()
+        client_secret = values.get("GRAPH_CLIENT_SECRET", "")
+        interval = values.get("GRAPH_POLL_INTERVAL_SECONDS", "60")
+        try:
+            interval_seconds = int(interval)
+        except ValueError as error:
+            raise WorkflowError(
+                422,
+                "connector_not_configured",
+                "The worker polling interval is invalid.",
+            ) from error
+        if not tenant_id or not client_id or not client_secret:
+            raise WorkflowError(
+                422,
+                "connector_not_configured",
+                "Configure the Graph tenant ID, client ID, and client secret first.",
+            )
+        return GraphSettings(tenant_id, client_id, client_secret, interval_seconds)
+except ZoneInfoNotFoundError as error:
+    raise RuntimeError("REPORT_TIMEZONE must be a valid IANA timezone.") from error
+
+
+def _try_graph_settings_from_worker() -> GraphSettings | None:
+    try:
+        return _graph_settings_from_worker()
+    except WorkflowError:
+        return None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if get_auth_mode() == "entra":
+        get_entra_settings()
+    else:
+        get_direct_auth_settings()
+    if APP_ENV == "production":
+        raise RuntimeError(
+            "Production startup is disabled until Microsoft Graph ingestion, mailbox authorization, "
+            "and operational controls are configured."
+        )
+    stop_event: threading.Event | None = None
+    worker_thread: threading.Thread | None = None
+    auto_start_worker = os.getenv("GRAPH_AUTO_START_WORKER", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+    }
+    if auto_start_worker and engine.dialect.name == "postgresql":
+        stop_event = threading.Event()
+        worker_thread = threading.Thread(
+            target=run_worker,
+            kwargs={
+                "stop_event": stop_event,
+                "raise_on_lock_conflict": False,
+                "settings_loader": _try_graph_settings_from_worker,
+            },
+            name="graph-sync-worker",
+            daemon=True,
+        )
+        worker_thread.start()
+    try:
+        yield
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        if worker_thread is not None:
+            worker_thread.join(timeout=5)
+
+
+app = FastAPI(
+    title="SYSNET ONE Mail Monitor API",
+    version="0.1.0",
+    description="Mail-monitor API. Live mailbox and Entra integrations must be configured before use.",
+    lifespan=lifespan,
+)
+
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+@app.exception_handler(WorkflowError)
+async def workflow_error_handler(_request: Request, error: WorkflowError):
+    return JSONResponse(
+        status_code=error.status_code,
+        content={"error": {"code": error.code, "message": error.message}},
+    )
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _mailbox_data(
+    session: Session,
+    mailbox: Mailbox,
+    now: datetime,
+    report_timezone: ZoneInfo,
+) -> dict:
+    day_start = datetime.combine(
+        now.astimezone(report_timezone).date(),
+        time.min,
+        report_timezone,
+    ).astimezone(timezone.utc)
+    day_end = day_start + timedelta(days=1)
+
+    counts = session.execute(
+        select(
+            func.count(case((Delivery.status == "pending", 1))).label("pending_count"),
+            func.count(
+                case((and_(Delivery.status == "pending", Delivery.due_at <= now), 1))
+            ).label("overdue_count"),
+            func.min(
+                case((Delivery.status == "pending", Delivery.received_at))
+            ).label("oldest_pending"),
+            func.count(
+                case((
+                    and_(
+                        Delivery.status != "excluded",
+                        Delivery.received_at >= day_start,
+                        Delivery.received_at < day_end,
+                    ),
+                    1,
+                ))
+            ).label("received_today"),
+        ).where(Delivery.mailbox_id == mailbox.id)
+    ).one()
+
+    sync_errors = session.scalars(
+        select(GraphSyncCursor.last_error).where(
+            GraphSyncCursor.mailbox_id == mailbox.id,
+            GraphSyncCursor.enabled.is_(True),
+            GraphSyncCursor.last_error.is_not(None),
+        )
+    ).all()
+    return {
+        "id": mailbox.id,
+        "name": mailbox.name,
+        "email": mailbox.email,
+        "category": mailbox.category,
+        "provider": mailbox.provider,
+        "enabled": mailbox.enabled,
+        "healthStatus": mailbox.health_status,
+        "lastSuccessfulSyncAt": _iso(mailbox.last_successful_sync_at),
+        "syncError": sync_errors[0] if sync_errors else None,
+        "ackSlaSeconds": mailbox.ack_sla_seconds,
+        "pendingCount": counts.pending_count or 0,
+        "overdueCount": counts.overdue_count or 0,
+        "oldestPendingAt": _iso(counts.oldest_pending),
+        "receivedToday": counts.received_today or 0,
+    }
+
+
+def _delivery_data(delivery: Delivery, mailbox: Mailbox, now: datetime) -> dict:
+    received_at = delivery.received_at.replace(tzinfo=timezone.utc) if delivery.received_at.tzinfo is None else delivery.received_at
+    due_at = delivery.due_at.replace(tzinfo=timezone.utc) if delivery.due_at.tzinfo is None else delivery.due_at
+    acknowledged_at = (
+        delivery.acknowledged_at.replace(tzinfo=timezone.utc)
+        if delivery.acknowledged_at is not None and delivery.acknowledged_at.tzinfo is None
+        else delivery.acknowledged_at
+    )
+    breached = (
+        acknowledged_at >= due_at
+        if delivery.status == "acknowledged" and acknowledged_at is not None
+        else delivery.status == "pending" and due_at <= now
+    )
+    return {
+        "id": delivery.id,
+        "mailboxId": delivery.mailbox_id,
+        "mailboxName": mailbox.name,
+        "mailboxEmail": mailbox.email,
+        "mailboxCategory": mailbox.category,
+        "subject": delivery.subject,
+        "senderName": delivery.sender_name,
+        "senderAddress": delivery.sender_address,
+        "receivedAt": _iso(received_at),
+        "capturedAt": _iso(delivery.captured_at),
+        "dueAt": _iso(due_at),
+        "isRead": delivery.is_read,
+        "outlookUrl": delivery.outlook_url,
+        "status": delivery.status,
+        "isOverdue": delivery.status == "pending" and due_at <= now,
+        "breached": breached,
+        "acknowledgedAt": _iso(delivery.acknowledged_at),
+        "acknowledgedBy": delivery.acknowledged_by,
+        "version": delivery.version,
+        "reopenCycle": delivery.reopen_cycle,
+    }
+
+
+def _cursor_encode(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _cursor_decode(value: str) -> dict:
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode()))
+        if not isinstance(payload, dict) or not {"snapshotAt", "receivedAt", "id", "group"} <= payload.keys():
+            raise ValueError("cursor fields are missing")
+        snapshot_at = datetime.fromisoformat(payload["snapshotAt"].replace("Z", "+00:00"))
+        received_at = datetime.fromisoformat(payload["receivedAt"].replace("Z", "+00:00"))
+        if payload["group"] not in (0, 1, None) or not isinstance(payload["id"], str):
+            raise ValueError("cursor fields are invalid")
+        return {**payload, "snapshotAt": snapshot_at, "receivedAt": received_at}
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError, binascii.Error) as error:
+        raise WorkflowError(422, "invalid_cursor", "The pagination cursor is invalid.") from error
+
+
+def _require_mailbox_scope(scope: MailboxAccess) -> set[str]:
+    if not scope.view_ids:
+        raise WorkflowError(403, "mailbox_scope_required", "No mailbox view grants are assigned to this account.")
+    return scope.view_ids
+
+
+def _source_mode(session: Session, mailbox_ids: set[str], connected_count: int) -> str:
+    if not mailbox_ids:
+        return "unconfigured"
+    configured_count = session.scalar(
+        select(func.count()).select_from(GraphSyncCursor).join(
+            Mailbox, GraphSyncCursor.mailbox_id == Mailbox.id
+        ).where(
+            GraphSyncCursor.mailbox_id.in_(mailbox_ids),
+            GraphSyncCursor.enabled.is_(True),
+            Mailbox.enabled.is_(True),
+        )
+    )
+    if not configured_count:
+        return "unconfigured"
+    return "live" if connected_count else "degraded"
+
+
+def _require_delivery_grant(
+    session: Session,
+    delivery_id: str,
+    mailbox_ids: set[str],
+    permission_ids: set[str],
+) -> Delivery:
+    delivery = session.get(Delivery, delivery_id)
+    if delivery is None or delivery.mailbox_id not in mailbox_ids or delivery.mailbox_id not in permission_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+    return delivery
+
+
+def _require_application_permission(
+    session: Session,
+    user: dict,
+    permission_key: str,
+) -> None:
+    access = resolve_application_access(session, user)
+    if not access.can(permission_key):
+        raise WorkflowError(403, "permission_denied", "The account does not have this application permission.")
+
+
+def _require_role_control(
+    session: Session,
+    user: dict,
+    target_role: RbacRole,
+) -> ApplicationAccess:
+    access = resolve_application_access(session, user)
+    if not access.can_manage_role(target_role.hierarchy_level):
+        raise WorkflowError(
+            403,
+            "role_control_denied",
+            "The account cannot control this role.",
+        )
+    return access
+
+
+def _application_settings(session: Session) -> dict[str, dict]:
+    rows = session.scalars(select(ApplicationSetting).order_by(ApplicationSetting.key)).all()
+    settings = {}
+    for row in rows:
+        value = row.value
+        if not isinstance(value, dict) or "type" not in value or "value" not in value:
+            raise RuntimeError(f"Application setting {row.key} has an invalid stored value.")
+        settings[row.key] = value
+    return settings
+
+
+def _report_timezone(session: Session) -> ZoneInfo:
+    setting = _application_settings(session).get("policy.reporting_timezone")
+    value = setting["value"] if setting else str(REPORT_TIMEZONE)
+    try:
+        return ZoneInfo(str(value))
+    except (ZoneInfoNotFoundError, TypeError) as error:
+        raise RuntimeError("policy.reporting_timezone contains an invalid IANA timezone.") from error
+
+
+@app.get("/api/v1/health/live")
+def live_health():
+    return {"status": "live"}
+
+
+@app.get("/api/v1/health/ready")
+def ready_health(session: Annotated[Session, Depends(get_db)]):
+    session.execute(text("SELECT 1"))
+    configured = session.scalar(
+        select(func.count()).select_from(GraphSyncCursor).join(
+            Mailbox, GraphSyncCursor.mailbox_id == Mailbox.id
+        ).where(
+            GraphSyncCursor.enabled.is_(True),
+            Mailbox.enabled.is_(True),
+        )
+    )
+    healthy = session.scalar(
+        select(func.count()).select_from(Mailbox).where(
+            Mailbox.enabled.is_(True),
+            Mailbox.health_status == "healthy",
+        )
+    )
+    source_mode = "live" if healthy else "degraded" if configured else "unconfigured"
+    return {"status": "ready", "sourceMode": source_mode}
+
+
+@app.post("/api/v1/auth/direct/login")
+def local_login(
+    body: LocalLoginRequest,
+    session: Annotated[Session, Depends(get_db)],
+):
+    if get_auth_mode() != "direct":
+        raise WorkflowError(404, "direct_auth_unavailable", "Direct sign-in is not enabled.")
+    identifier = body.username.strip().casefold()
+    local_user = session.scalar(
+        select(LocalUser).where(LocalUser.username == identifier)
+    )
+    if local_user is None:
+        matching_principal = session.scalar(
+            select(RbacPrincipal).where(
+                RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
+                func.lower(RbacPrincipal.email) == identifier,
+            )
+        )
+        if matching_principal is not None:
+            local_user = session.get(LocalUser, matching_principal.principal_id)
+    if local_user is None:
+        raise WorkflowError(401, "invalid_credentials", "Invalid username or password.")
+    if not local_user.enabled:
+        raise WorkflowError(403, "account_disabled", "This account is disabled.")
+    if not verify_local_password(
+        body.password,
+        local_user.password_salt,
+        local_user.password_hash,
+    ):
+        raise WorkflowError(401, "invalid_credentials", "Invalid username or password.")
+    return issue_local_access_token_for_identity(
+        local_user.username,
+        local_user.display_name,
+        local_user.id,
+    )
+
+
+def _create_direct_user_record(
+    session: Session,
+    username: str,
+    password: str,
+    display_name: str,
+    role: RbacRole,
+    assigned_by: str,
+) -> LocalUser:
+    clean_username = username.strip().casefold()
+    if session.scalar(select(LocalUser).where(LocalUser.username == clean_username)):
+        raise WorkflowError(409, "username_exists", "This username already exists.")
+    user_id = str(uuid5(NAMESPACE_URL, f"sysnet-mail-monitor-local:{clean_username}"))
+    salt, password_hash = hash_local_password(password)
+    local_user = LocalUser(
+        id=user_id,
+        username=clean_username,
+        display_name=display_name.strip(),
+        password_salt=salt,
+        password_hash=password_hash,
+        enabled=True,
+    )
+    principal = session.scalar(
+        select(RbacPrincipal).where(
+            RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
+            RbacPrincipal.principal_id == user_id,
+        )
+    )
+    session.add(local_user)
+    if principal is None:
+        principal = RbacPrincipal(
+            tenant_id=LOCAL_TENANT_ID,
+            principal_id=user_id,
+            display_name=display_name.strip(),
+            email=clean_username,
+            enabled=True,
+        )
+        session.add(principal)
+    else:
+        principal.display_name = display_name.strip()
+        principal.email = clean_username
+        principal.enabled = True
+    try:
+        session.flush()
+        existing_role = session.scalar(
+            select(RbacUserRole).where(
+                RbacUserRole.principal_id == principal.id,
+                RbacUserRole.role_id == role.id,
+            )
+        )
+        if existing_role is None:
+            session.add(RbacUserRole(
+                principal_id=principal.id,
+                role_id=role.id,
+                assigned_by=assigned_by,
+            ))
+        session.commit()
+    except IntegrityError as error:
+        session.rollback()
+        raise WorkflowError(409, "username_exists", "This username already exists.") from error
+    session.refresh(local_user)
+    return local_user
+
+
+@app.get("/api/v1/auth/direct/bootstrap-status")
+def direct_bootstrap_status(session: Annotated[Session, Depends(get_db)]):
+    count = session.scalar(select(func.count()).select_from(LocalUser))
+    return {"hasUsers": bool(count)}
+
+
+@app.post("/api/v1/auth/direct/bootstrap")
+def bootstrap_direct_user(
+    body: DirectBootstrapRequest,
+    session: Annotated[Session, Depends(get_db)],
+):
+    if get_auth_mode() != "direct":
+        raise WorkflowError(404, "direct_auth_unavailable", "Direct sign-in is not enabled.")
+    if session.scalar(select(func.count()).select_from(LocalUser)):
+        raise WorkflowError(409, "bootstrap_complete", "A direct user already exists.")
+    role = session.scalar(
+        select(RbacRole).where(
+            RbacRole.key == "super_administrator",
+            RbacRole.enabled.is_(True),
+        )
+    )
+    if role is None:
+        raise WorkflowError(500, "super_role_missing", "The Super Administrator role is missing.")
+    local_user = _create_direct_user_record(
+        session,
+        body.username,
+        body.password,
+        body.displayName,
+        role,
+        "bootstrap",
+    )
+    return issue_local_access_token_for_identity(
+        local_user.username,
+        local_user.display_name,
+        local_user.id,
+    )
+
+
+@app.post("/api/v1/auth/direct/users")
+def create_local_user(
+    body: LocalUserCreateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    if not access.can("rbac.manage"):
+        raise WorkflowError(403, "permission_denied", "The account cannot create users.")
+    role = session.get(RbacRole, body.roleId)
+    if role is None or not role.enabled:
+        raise WorkflowError(404, "role_not_found", "The requested role was not found.")
+    if not access.can_manage_role(role.hierarchy_level):
+        raise WorkflowError(
+            403,
+            "role_control_denied",
+            "The account cannot assign this role.",
+        )
+
+    local_user = _create_direct_user_record(
+        session,
+        body.username,
+        body.password,
+        body.displayName,
+        role,
+        audit_actor(user),
+    )
+    return {
+        "id": local_user.id,
+        "username": local_user.username,
+        "displayName": local_user.display_name,
+        "roleId": role.id,
+    }
+
+
+@app.get("/api/v1/auth/direct/users")
+def list_local_users(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "rbac.manage")
+    local_users = session.scalars(
+        select(LocalUser).order_by(LocalUser.display_name)
+    ).all()
+    principals = session.scalars(
+        select(RbacPrincipal).where(
+            RbacPrincipal.tenant_id == LOCAL_TENANT_ID,
+            RbacPrincipal.principal_id.in_([item.id for item in local_users]),
+        )
+    ).all()
+    principal_by_identity = {
+        principal.principal_id: principal.id
+        for principal in principals
+    }
+    assignments = session.scalars(
+        select(RbacUserRole).where(
+            RbacUserRole.principal_id.in_(principal_by_identity.values())
+        )
+    ).all()
+    roles_by_principal = {}
+    for assignment in assignments:
+        roles_by_principal.setdefault(assignment.principal_id, []).append(assignment.role_id)
+    return {
+        "users": [
+            {
+                "id": item.id,
+                "username": item.username,
+                "displayName": item.display_name,
+                "enabled": item.enabled,
+                "roleIds": roles_by_principal.get(
+                    principal_by_identity.get(item.id),
+                    [],
+                ),
+            }
+            for item in local_users
+        ]
+    }
+
+
+@app.get("/api/v1/connectors/status")
+def connector_status(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.view")
+    values = _worker_environment()
+    cursors = session.scalars(
+        select(GraphSyncCursor)
+        .options(joinedload(GraphSyncCursor.mailbox))
+        .order_by(GraphSyncCursor.folder_name)
+    ).all()
+    try:
+        poll_interval = int(values.get("GRAPH_POLL_INTERVAL_SECONDS", "60"))
+    except ValueError:
+        poll_interval = 60
+    return {
+        "credentials": {
+            "tenantId": values.get("GRAPH_TENANT_ID", ""),
+            "clientId": values.get("GRAPH_CLIENT_ID", ""),
+            "configured": bool(
+                values.get("GRAPH_TENANT_ID")
+                and values.get("GRAPH_CLIENT_ID")
+                and values.get("GRAPH_CLIENT_SECRET")
+            ),
+            "pollIntervalSeconds": poll_interval,
+        },
+        "mailboxes": [
+            {
+                "id": cursor.mailbox.id,
+                "name": cursor.mailbox.name,
+                "email": cursor.mailbox.email,
+                "category": cursor.mailbox.category,
+                "folderId": cursor.folder_id,
+                "folderName": cursor.folder_name,
+                "enabled": cursor.enabled and cursor.mailbox.enabled,
+                "healthStatus": cursor.mailbox.health_status,
+                "lastSuccessfulSyncAt": _iso(cursor.last_successful_sync_at),
+                "lastError": cursor.last_error,
+            }
+            for cursor in cursors
+        ],
+    }
+
+
+@app.put("/api/v1/connectors/credentials")
+def configure_connector_credentials(
+    body: ConnectorCredentialsRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    _write_worker_environment({
+        "GRAPH_TENANT_ID": body.tenantId,
+        "GRAPH_CLIENT_ID": body.clientId,
+        "GRAPH_CLIENT_SECRET": body.clientSecret,
+        "GRAPH_POLL_INTERVAL_SECONDS": str(body.pollIntervalSeconds),
+    })
+    return {"configured": True, "tenantId": body.tenantId, "clientId": body.clientId}
+
+
+@app.post("/api/v1/connectors/test")
+def test_connector(
+    body: ConnectorTestRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    settings = _graph_settings_from_worker()
+    try:
+        result = GraphClient(settings).test_mailbox_access(
+            body.mailboxEmail.strip(),
+            body.folderId.strip(),
+        )
+    except GraphSyncError as error:
+        raise WorkflowError(
+            422,
+            "connector_test_failed",
+            str(error),
+        ) from error
+    return {"connected": True, **result}
+
+
+@app.post("/api/v1/connectors/mailboxes")
+def configure_connector_mailbox(
+    body: ConnectorMailboxRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    settings = _graph_settings_from_worker()
+    try:
+        GraphClient(settings).test_mailbox_access(
+            body.email.strip(),
+            body.folderId.strip(),
+        )
+    except GraphSyncError as error:
+        raise WorkflowError(
+            422,
+            "connector_test_failed",
+            str(error),
+        ) from error
+    if body.category not in {
+        "Helpdesk",
+        "Website Sales",
+        "Critical Monitoring",
+        "Other Monitoring",
+        "Shared / General",
+    }:
+        raise WorkflowError(422, "invalid_category", "The mailbox category is invalid.")
+    try:
+        initial_sync = datetime.fromisoformat(
+            body.initialSyncFrom.replace("Z", "+00:00")
+        )
+    except ValueError as error:
+        raise WorkflowError(
+            422,
+            "invalid_initial_sync",
+            "Initial sync timestamp must be ISO-8601.",
+        ) from error
+    if initial_sync.tzinfo is None:
+        raise WorkflowError(
+            422,
+            "invalid_initial_sync",
+            "Initial sync timestamp must include a timezone.",
+        )
+    initial_sync = initial_sync.astimezone(timezone.utc)
+    existing = session.scalar(
+        select(Mailbox).where(Mailbox.email == body.email.strip().casefold())
+    )
+    if existing:
+        if not existing.enabled:
+            raise WorkflowError(409, "mailbox_disabled", "Enable this mailbox before configuring Graph sync.")
+        existing_cursor = session.scalar(
+            select(GraphSyncCursor).where(
+                GraphSyncCursor.mailbox_id == existing.id,
+                GraphSyncCursor.folder_id == body.folderId.strip(),
+            )
+        )
+        if existing_cursor:
+            raise WorkflowError(
+                409,
+                "mailbox_folder_exists",
+                "This mailbox folder is already configured.",
+            )
+        mailbox = existing
+    else:
+        mailbox = Mailbox(
+            id=str(uuid4()),
+            name=body.name.strip(),
+            email=body.email.strip().casefold(),
+            category=body.category,
+            provider="microsoft365",
+            enabled=True,
+            health_status="not_configured",
+            ack_sla_seconds=body.acknowledgementMinutes * 60,
+            supervisor_alert_seconds=body.supervisorAlertMinutes * 60,
+            alert_repeat_seconds=body.repeatMinutes * 60,
+        )
+        session.add(mailbox)
+    cursor = GraphSyncCursor(
+        id=str(uuid4()),
+        mailbox=mailbox,
+        folder_id=body.folderId.strip(),
+        folder_name=body.folderName.strip(),
+        initial_sync_from=initial_sync,
+        enabled=True,
+    )
+    session.add(cursor)
+    session.flush()
+
+    existing_grant = session.scalar(
+        select(MailboxGrant).where(
+            MailboxGrant.tenant_id == user["tid"],
+            MailboxGrant.principal_type == "user",
+            MailboxGrant.principal_id == user["oid"],
+            MailboxGrant.mailbox_id == mailbox.id,
+        )
+    )
+    if existing_grant is None:
+        session.add(MailboxGrant(
+            tenant_id=user["tid"],
+            principal_type="user",
+            principal_id=user["oid"],
+            mailbox_id=mailbox.id,
+            role="admin",
+            can_view_mail=True,
+            can_acknowledge=True,
+            can_reopen=True,
+            can_export=True,
+            can_configure=True,
+            enabled=True,
+        ))
+    session.commit()
+    return {
+        "id": mailbox.id,
+        "email": mailbox.email,
+        "folderId": cursor.folder_id,
+        "enabled": mailbox.enabled,
+    }
+
+
+@app.patch("/api/v1/connectors/mailboxes/{mailbox_id}")
+def update_connector_mailbox(
+    mailbox_id: str,
+    body: ConnectorMailboxUpdateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    mailbox = session.get(Mailbox, mailbox_id)
+    if mailbox is None:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    mailbox.enabled = body.enabled
+    if not body.enabled:
+        mailbox.health_status = "disabled"
+    elif mailbox.health_status == "disabled":
+        mailbox.health_status = "not_configured"
+    cursors = session.scalars(
+        select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
+    ).all()
+    for cursor in cursors:
+        cursor.enabled = body.enabled
+    session.commit()
+    return {
+        "id": mailbox.id,
+        "enabled": mailbox.enabled,
+        "healthStatus": mailbox.health_status,
+    }
+
+
+@app.delete("/api/v1/connectors/mailboxes/{mailbox_id}")
+def delete_connector_mailbox(
+    mailbox_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    mailbox = session.get(Mailbox, mailbox_id)
+    if mailbox is None:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    delivery_ids = select(Delivery.id).where(Delivery.mailbox_id == mailbox_id)
+    session.execute(delete(AlertSchedule).where(AlertSchedule.delivery_id.in_(delivery_ids)))
+    session.execute(delete(AuditEvent).where(AuditEvent.delivery_id.in_(delivery_ids)))
+    session.execute(delete(Delivery).where(Delivery.mailbox_id == mailbox_id))
+    session.execute(delete(MailboxGrant).where(MailboxGrant.mailbox_id == mailbox_id))
+    session.execute(delete(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id))
+    session.delete(mailbox)
+    session.commit()
+    return {
+        "id": mailbox_id,
+        "removed": True,
+    }
+
+
+@app.get("/api/v1/settings")
+def get_application_settings(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    if not access.can("settings.view"):
+        raise WorkflowError(403, "permission_denied", "The account cannot view application settings.")
+    settings = _application_settings(session)
+    return {
+        "settings": {
+            key: setting["value"]
+            for key, setting in settings.items()
+        },
+        "canConfigure": access.can("settings.configure"),
+    }
+
+
+@app.put("/api/v1/settings")
+def update_application_settings(
+    body: ApplicationSettingsRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "settings.configure")
+    stored = _application_settings(session)
+    unknown = set(body.settings) - set(APPLICATION_SETTING_TYPES)
+    if unknown:
+        raise WorkflowError(422, "invalid_setting", "One or more application setting keys are invalid.")
+
+    for key, value in body.settings.items():
+        expected_type, minimum, maximum = APPLICATION_SETTING_TYPES[key]
+        if expected_type == "integer":
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum or value > maximum:
+                raise WorkflowError(
+                    422,
+                    "invalid_setting",
+                    f"{key} must be an integer from {minimum} to {maximum}.",
+                )
+        elif not isinstance(value, str) or len(value.strip()) < minimum or len(value.strip()) > maximum:
+            raise WorkflowError(
+                422,
+                "invalid_setting",
+                f"{key} must be text from {minimum} to {maximum} characters.",
+            )
+        if key == "policy.reporting_timezone":
+            try:
+                ZoneInfo(value.strip())
+            except (ZoneInfoNotFoundError, TypeError) as error:
+                raise WorkflowError(
+                    422,
+                    "invalid_timezone",
+                    "policy.reporting_timezone must be a valid IANA timezone.",
+                ) from error
+
+        row = stored.get(key)
+        if row is None:
+            raise WorkflowError(404, "setting_not_found", f"Application setting {key} was not found.")
+        row = session.scalar(select(ApplicationSetting).where(ApplicationSetting.key == key))
+        row.value = {"type": expected_type, "value": value.strip() if expected_type == "text" else value}
+        row.updated_at = utc_now()
+        row.updated_by = audit_actor(user)
+
+    session.commit()
+    return get_application_settings(session, user)
+
+
+@app.get("/api/v1/rbac/catalog")
+def rbac_catalog(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    if not access.can("rbac.manage"):
+        raise WorkflowError(
+            403,
+            "permission_denied",
+            "The account cannot manage access.",
+        )
+    permissions = session.scalars(
+        select(RbacPermission).where(RbacPermission.enabled.is_(True)).order_by(
+            RbacPermission.feature,
+            RbacPermission.name,
+        )
+    ).all()
+    roles = session.scalars(
+        select(RbacRole).where(RbacRole.enabled.is_(True)).order_by(RbacRole.name)
+    ).all()
+    role_permission_rows = session.execute(
+        select(RbacRolePermission.role_id, RbacPermission.key)
+        .join(RbacPermission, RbacPermission.id == RbacRolePermission.permission_id)
+    ).all()
+    role_permissions = {}
+    for role_id, key in role_permission_rows:
+        role_permissions.setdefault(role_id, []).append(key)
+    principals = session.scalars(
+        select(RbacPrincipal).where(RbacPrincipal.enabled.is_(True)).order_by(
+            RbacPrincipal.display_name
+        )
+    ).all()
+    assignments = session.execute(
+        select(RbacUserRole.principal_id, RbacUserRole.role_id)
+    ).all()
+    principal_roles = {}
+    for principal_id, role_id in assignments:
+        principal_roles.setdefault(principal_id, []).append(role_id)
+
+    return {
+        "permissions": [
+            {
+                "key": permission.key,
+                "feature": permission.feature,
+                "name": permission.name,
+                "description": permission.description,
+            }
+            for permission in permissions
+        ],
+        "roles": [
+            {
+                "id": role.id,
+                "key": role.key,
+                "name": role.name,
+                "description": role.description,
+                "isSystem": role.is_system,
+                "hierarchyLevel": role.hierarchy_level,
+                "controllable": access.can_manage_role(role.hierarchy_level),
+                "permissionKeys": role_permissions.get(role.id, []),
+            }
+            for role in roles
+        ],
+        "principals": [
+            {
+                "id": principal.id,
+                "tenantId": principal.tenant_id,
+                "principalId": principal.principal_id,
+                "displayName": principal.display_name,
+                "email": principal.email,
+                "roleIds": principal_roles.get(principal.id, []),
+            }
+            for principal in principals
+        ],
+        "currentRoleLevel": access.highest_role_level,
+        "isSuperAdministrator": access.is_super_administrator,
+        "canCreateRoles": access.can_manage_role(50),
+    }
+
+
+@app.post("/api/v1/rbac/roles")
+def create_rbac_role(
+    body: RoleCreateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    if not access.can_manage_role(50):
+        raise WorkflowError(
+            403,
+            "role_control_denied",
+            "The account cannot create roles.",
+        )
+    clean_name = body.name.strip()
+    if not clean_name:
+        raise WorkflowError(422, "role_name_required", "A role name is required.")
+    role = RbacRole(
+        id=str(uuid4()),
+        key=f"custom-{uuid4()}",
+        name=clean_name,
+        description=body.description.strip(),
+        is_system=False,
+        enabled=True,
+        hierarchy_level=50,
+    )
+    session.add(role)
+    session.flush()
+    _replace_role_permissions(session, role.id, body.permissionKeys)
+    session.commit()
+    return {"id": role.id, "name": role.name}
+
+
+def _replace_role_permissions(
+    session: Session,
+    role_id: str,
+    permission_keys: list[str],
+    actor_access: ApplicationAccess | None = None,
+) -> None:
+    role = session.get(RbacRole, role_id)
+    if role is None:
+        raise WorkflowError(404, "role_not_found", "Role not found.")
+    if actor_access is not None and not actor_access.can_manage_role(role.hierarchy_level):
+        raise WorkflowError(
+            403,
+            "role_control_denied",
+            "The account cannot control this role.",
+        )
+    unique_keys = set(permission_keys)
+    permissions = session.scalars(
+        select(RbacPermission).where(
+            RbacPermission.key.in_(unique_keys),
+            RbacPermission.enabled.is_(True),
+        )
+    ).all()
+    if len(permissions) != len(unique_keys):
+        raise WorkflowError(422, "invalid_permission", "One or more permissions are invalid.")
+    session.execute(delete(RbacRolePermission).where(RbacRolePermission.role_id == role_id))
+    session.add_all([
+        RbacRolePermission(role_id=role_id, permission_id=permission.id)
+        for permission in permissions
+    ])
+
+
+@app.put("/api/v1/rbac/roles/{role_id}/permissions")
+def update_rbac_role_permissions(
+    role_id: str,
+    body: RolePermissionRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    _replace_role_permissions(
+        session,
+        role_id,
+        body.permissionKeys,
+        actor_access=access,
+    )
+    session.commit()
+    return {"id": role_id, "permissionKeys": body.permissionKeys}
+
+
+@app.post("/api/v1/rbac/principals")
+def create_rbac_principal(
+    body: PrincipalCreateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "rbac.manage")
+    principal = RbacPrincipal(
+        tenant_id=body.tenantId.strip(),
+        principal_id=body.principalId.strip(),
+        display_name=body.displayName.strip(),
+        email=body.email.strip(),
+        enabled=True,
+    )
+    session.add(principal)
+    try:
+        session.commit()
+    except IntegrityError as error:
+        session.rollback()
+        raise WorkflowError(409, "principal_exists", "The principal already exists.") from error
+    return {"id": principal.id, "displayName": principal.display_name}
+
+
+@app.post("/api/v1/rbac/principals/{principal_row_id}/roles")
+def assign_rbac_role(
+    principal_row_id: str,
+    body: PrincipalRoleRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    principal = session.get(RbacPrincipal, principal_row_id)
+    role = session.get(RbacRole, body.roleId)
+    if principal is None:
+        raise WorkflowError(404, "principal_not_found", "Principal not found.")
+    if role is None or not role.enabled:
+        raise WorkflowError(404, "role_not_found", "Role not found.")
+    if not access.can_manage_role(role.hierarchy_level):
+        raise WorkflowError(
+            403,
+            "role_control_denied",
+            "The account cannot assign this role.",
+        )
+    assignment = RbacUserRole(
+        principal_id=principal.id,
+        role_id=role.id,
+        assigned_by=user["oid"],
+    )
+    session.add(assignment)
+    try:
+        session.commit()
+    except IntegrityError as error:
+        session.rollback()
+        raise WorkflowError(409, "role_already_assigned", "The role is already assigned.") from error
+    return {"principalId": principal.id, "roleId": role.id}
+
+
+@app.put("/api/v1/rbac/principals/{principal_row_id}/roles")
+def replace_rbac_roles(
+    principal_row_id: str,
+    body: PrincipalRolesUpdateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    access = resolve_application_access(session, user)
+    if not access.can("rbac.manage"):
+        raise WorkflowError(
+            403,
+            "permission_denied",
+            "The account cannot manage access.",
+        )
+    principal = session.get(RbacPrincipal, principal_row_id)
+    if principal is None:
+        raise WorkflowError(404, "principal_not_found", "Principal not found.")
+
+    unique_role_ids = list(dict.fromkeys(body.roleIds))
+    roles = session.scalars(
+        select(RbacRole).where(
+            RbacRole.id.in_(unique_role_ids),
+            RbacRole.enabled.is_(True),
+        )
+    ).all() if unique_role_ids else []
+    if len(roles) != len(unique_role_ids):
+        raise WorkflowError(404, "role_not_found", "One or more roles were not found.")
+
+    existing_assignments = session.scalars(
+        select(RbacUserRole).where(RbacUserRole.principal_id == principal.id)
+    ).all()
+    existing_role_ids = {item.role_id for item in existing_assignments}
+    existing_roles = session.scalars(
+        select(RbacRole).where(RbacRole.id.in_(existing_role_ids))
+    ).all() if existing_role_ids else []
+    existing_by_id = {role.id: role for role in existing_roles}
+    requested_by_id = {role.id: role for role in roles}
+
+    changed_ids = existing_role_ids.symmetric_difference(set(unique_role_ids))
+    for role_id in changed_ids:
+        target = requested_by_id.get(role_id) or existing_by_id.get(role_id)
+        if target and not access.can_manage_role(target.hierarchy_level):
+            raise WorkflowError(
+                403,
+                "role_control_denied",
+                f"The account cannot modify the '{target.name}' role.",
+            )
+
+    if changed_ids:
+        to_remove = [item for item in existing_assignments if item.role_id in (existing_role_ids - set(unique_role_ids))]
+        for item in to_remove:
+            session.delete(item)
+        for role_id in set(unique_role_ids) - existing_role_ids:
+            session.add(RbacUserRole(
+                principal_id=principal.id,
+                role_id=role_id,
+                assigned_by=audit_actor(user),
+            ))
+        session.commit()
+    return {"principalId": principal.id, "roleIds": unique_role_ids}
+
+
+@app.get("/api/v1/rbac/mailbox-grants")
+def list_mailbox_grants(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "rbac.manage")
+    grants = session.scalars(
+        select(MailboxGrant)
+        .options(joinedload(MailboxGrant.mailbox))
+        .order_by(MailboxGrant.mailbox_id, MailboxGrant.principal_id)
+    ).all()
+    mailboxes = session.scalars(select(Mailbox).order_by(Mailbox.name)).all()
+    return {
+        "grants": [
+            {
+                "id": grant.id,
+                "tenantId": grant.tenant_id,
+                "principalType": grant.principal_type,
+                "principalId": grant.principal_id,
+                "mailboxId": grant.mailbox_id,
+                "mailboxName": grant.mailbox.name if grant.mailbox else "",
+                "mailboxEmail": grant.mailbox.email if grant.mailbox else "",
+                "role": grant.role,
+                "canViewMail": grant.can_view_mail,
+                "canAcknowledge": grant.can_acknowledge,
+                "canReopen": grant.can_reopen,
+                "canExport": grant.can_export,
+                "canConfigure": grant.can_configure,
+                "enabled": grant.enabled,
+            }
+            for grant in grants
+        ],
+        "mailboxes": [
+            {"id": mailbox.id, "name": mailbox.name, "email": mailbox.email}
+            for mailbox in mailboxes
+        ],
+    }
+
+
+@app.post("/api/v1/rbac/mailbox-grants")
+def create_mailbox_grant(
+    body: MailboxGrantCreateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "rbac.manage")
+    if body.principalType not in {"user", "group"}:
+        raise WorkflowError(422, "invalid_principal_type", "principalType must be 'user' or 'group'.")
+    if body.role not in {"engineer", "supervisor", "admin", "management_tv"}:
+        raise WorkflowError(422, "invalid_role", "role must be engineer, supervisor, admin, or management_tv.")
+    if session.get(Mailbox, body.mailboxId) is None:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    grant = MailboxGrant(
+        tenant_id=body.tenantId,
+        principal_type=body.principalType,
+        principal_id=body.principalId,
+        mailbox_id=body.mailboxId,
+        role=body.role,
+        can_view_mail=body.canViewMail,
+        can_acknowledge=body.canAcknowledge,
+        can_reopen=body.canReopen,
+        can_export=body.canExport,
+        can_configure=body.canConfigure,
+        enabled=True,
+    )
+    session.add(grant)
+    try:
+        session.commit()
+    except IntegrityError as error:
+        session.rollback()
+        raise WorkflowError(409, "grant_exists", "This mailbox grant already exists.") from error
+    return {"id": grant.id}
+
+
+@app.patch("/api/v1/rbac/mailbox-grants/{grant_id}")
+def update_mailbox_grant(
+    grant_id: str,
+    body: MailboxGrantUpdateRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "rbac.manage")
+    grant = session.get(MailboxGrant, grant_id)
+    if grant is None:
+        raise WorkflowError(404, "grant_not_found", "Mailbox grant not found.")
+    if body.enabled is not None:
+        grant.enabled = body.enabled
+    if body.canViewMail is not None:
+        grant.can_view_mail = body.canViewMail
+    if body.canAcknowledge is not None:
+        grant.can_acknowledge = body.canAcknowledge
+    if body.canReopen is not None:
+        grant.can_reopen = body.canReopen
+    if body.canExport is not None:
+        grant.can_export = body.canExport
+    if body.canConfigure is not None:
+        grant.can_configure = body.canConfigure
+    session.commit()
+    return {"id": grant.id, "enabled": grant.enabled}
+
+
+@app.get("/api/v1/dashboard")
+def dashboard(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    app_access = resolve_application_access(session, user)
+    is_super_admin = app_access.is_super_administrator
+    can_manage_access = app_access.can("rbac.manage")
+    can_view_settings = app_access.can("settings.view") or app_access.can("settings.configure")
+    can_view_connector = app_access.can("connector.view") or app_access.can("connector.configure")
+    has_app_access = is_super_admin or can_manage_access or can_view_settings or can_view_connector
+    scoped_mailbox_ids = scope.view_ids | scope.aggregate_mailbox_ids
+    if not scoped_mailbox_ids and not scope.can_configure and not has_app_access:
+        raise WorkflowError(403, "mailbox_scope_required", "No mailbox grants are assigned to this account.")
+    now = utc_now()
+    visible_mailboxes = scope.view_ids
+    mailboxes = session.scalars(
+        select(Mailbox).where(Mailbox.id.in_(visible_mailboxes)).order_by(Mailbox.name)
+    ).all() if visible_mailboxes else []
+    report_timezone = _report_timezone(session)
+    mailbox_data = [
+        _mailbox_data(session, mailbox, now, report_timezone)
+        for mailbox in mailboxes
+    ]
+    day_start = datetime.combine(
+        now.astimezone(report_timezone).date(),
+        time.min,
+        report_timezone,
+    ).astimezone(timezone.utc)
+    day_end = day_start + timedelta(days=1)
+
+    if scoped_mailbox_ids:
+        agg = session.execute(
+            select(
+                func.count(case((Delivery.status == "pending", 1))).label("pending_count"),
+                func.count(
+                    case((and_(Delivery.status == "pending", Delivery.due_at <= now), 1))
+                ).label("overdue_count"),
+                func.count(
+                    case((
+                        and_(
+                            Delivery.status != "excluded",
+                            Delivery.received_at >= day_start,
+                            Delivery.received_at < day_end,
+                        ),
+                        1,
+                    ))
+                ).label("received_today"),
+                func.count(
+                    func.distinct(case((Delivery.status == "pending", Delivery.mailbox_id)))
+                ).label("mailboxes_pending_count"),
+            ).where(Delivery.mailbox_id.in_(scoped_mailbox_ids))
+        ).one()
+        pending_count = agg.pending_count or 0
+        overdue_count = agg.overdue_count or 0
+        received_today = agg.received_today or 0
+        mailboxes_pending_count = agg.mailboxes_pending_count or 0
+        connected_count = session.scalar(
+            select(func.count()).select_from(Mailbox).where(
+                Mailbox.id.in_(scoped_mailbox_ids),
+                Mailbox.health_status == "healthy",
+            )
+        ) or 0
+    else:
+        pending_count = 0
+        overdue_count = 0
+        received_today = 0
+        mailboxes_pending_count = 0
+        connected_count = 0
+
+    can_export = any(
+        permission["canExport"]
+        for mailbox_id, permission in scope.permissions.items()
+        if mailbox_id in visible_mailboxes
+    )
+    return {
+        "serverTime": _iso(now),
+        "reportTimezone": str(report_timezone),
+        "sourceMode": _source_mode(session, scoped_mailbox_ids, connected_count),
+        "totalMailboxes": len(scoped_mailbox_ids),
+        "connectedMailboxes": connected_count,
+        "identityConfigured": get_entra_settings() is not None,
+        "permissions": {
+            "mailboxes": {
+                mailbox_id: permissions
+                for mailbox_id, permissions in scope.permissions.items()
+                if mailbox_id in visible_mailboxes
+            },
+            "canConfigure": scope.can_configure or is_super_admin,
+            "canManageAccess": can_manage_access,
+            "canViewSettings": can_view_settings,
+            "canViewConnector": can_view_connector,
+            "canViewAggregate": scope.can_view_aggregate or is_super_admin,
+            "canViewMail": bool(visible_mailboxes) or is_super_admin,
+            "canViewHistory": scope.can_view_history or is_super_admin,
+            "canExport": can_export or is_super_admin,
+            "aggregateOnly": not (bool(visible_mailboxes) or is_super_admin) and scope.can_view_aggregate,
+        },
+        "receivedToday": received_today,
+        "pendingCount": pending_count,
+        "overdueCount": overdue_count,
+        "mailboxesPendingCount": mailboxes_pending_count,
+        "mailboxes": mailbox_data,
+    }
+
+
+@app.get("/api/v1/mailboxes")
+def list_mailboxes(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    mailbox_ids = _require_mailbox_scope(resolve_effective_mailbox_access(session, user))
+    now = utc_now()
+    report_timezone = _report_timezone(session)
+    mailboxes = session.scalars(
+        select(Mailbox).where(Mailbox.id.in_(mailbox_ids)).order_by(Mailbox.name)
+    ).all()
+    return {
+        "items": [
+            _mailbox_data(session, mailbox, now, report_timezone)
+            for mailbox in mailboxes
+        ],
+        "serverTime": _iso(now),
+    }
+
+
+@app.get("/api/v1/mailboxes/{mailbox_id}")
+def get_mailbox(
+    mailbox_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    if mailbox_id not in _require_mailbox_scope(resolve_effective_mailbox_access(session, user)):
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    mailbox = session.get(Mailbox, mailbox_id)
+    if mailbox is None:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    return _mailbox_data(session, mailbox, utc_now(), _report_timezone(session))
+
+
+@app.get("/api/v1/deliveries")
+def list_deliveries(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    mailbox_id: str | None = Query(default=None, alias="mailboxId"),
+    status: str = Query(default="pending"),
+    search: str | None = None,
+    cursor: str | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    is_super_admin = resolve_application_access(session, user).is_super_administrator
+    if not scope.view_ids and not is_super_admin:
+        raise WorkflowError(403, "mailbox_scope_required", "No mailbox view grants are assigned to this account.")
+    mailbox_ids = scope.view_ids
+    if mailbox_id and mailbox_id not in mailbox_ids:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    if not mailbox_ids:
+        return {
+            "items": [],
+            "nextCursor": None,
+            "serverTime": _iso(utc_now()),
+        }
+    if status not in {"pending", "acknowledged", "all"}:
+        raise WorkflowError(422, "invalid_status", "Status must be pending, acknowledged, or all.")
+    now = utc_now()
+    snapshot_at = now
+    after = None
+    if cursor:
+        after = _cursor_decode(cursor)
+        snapshot_at = after["snapshotAt"]
+
+    query = select(Delivery).options(joinedload(Delivery.mailbox))
+    query = query.where(Delivery.mailbox_id.in_(mailbox_ids))
+    if mailbox_id:
+        query = query.where(Delivery.mailbox_id == mailbox_id)
+    if status != "all":
+        query = query.where(Delivery.status == status)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.join(Mailbox).where(or_(
+            Delivery.subject.ilike(term),
+            Delivery.sender_name.ilike(term),
+            Delivery.sender_address.ilike(term),
+            Mailbox.name.ilike(term),
+            Mailbox.email.ilike(term),
+        ))
+
+    overdue_group = case((Delivery.due_at <= snapshot_at, 0), else_=1)
+    if status == "pending":
+        query = query.order_by(overdue_group.asc(), Delivery.received_at.asc(), Delivery.id.asc())
+        if after:
+            group = int(after["group"])
+            received_at = after["receivedAt"]
+            query = query.where(or_(
+                overdue_group > group,
+                and_(
+                    overdue_group == group,
+                    or_(
+                        Delivery.received_at > received_at,
+                        and_(Delivery.received_at == received_at, Delivery.id > after["id"]),
+                    ),
+                ),
+            ))
+    else:
+        query = query.order_by(Delivery.received_at.desc(), Delivery.id.desc())
+        if after:
+            received_at = after["receivedAt"]
+            query = query.where(or_(
+                Delivery.received_at < received_at,
+                and_(Delivery.received_at == received_at, Delivery.id < after["id"]),
+            ))
+
+    selected = session.scalars(query.limit(limit + 1)).unique().all()
+    has_more = len(selected) > limit
+    page = selected[:limit]
+    next_cursor = None
+    if has_more and page:
+        last = page[-1]
+        last_is_overdue = last.due_at.replace(tzinfo=timezone.utc) <= snapshot_at
+        next_cursor = _cursor_encode({
+            "snapshotAt": _iso(snapshot_at),
+            "group": 0 if last_is_overdue else 1,
+            "receivedAt": _iso(last.received_at),
+            "id": last.id,
+        })
+    return {
+        "items": [_delivery_data(delivery, delivery.mailbox, now) for delivery in page],
+        "nextCursor": next_cursor,
+        "serverTime": _iso(now),
+    }
+
+
+@app.post("/api/v1/deliveries/{delivery_id}/ack")
+def acknowledge(
+    delivery_id: str,
+    body: AcknowledgeRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = _require_delivery_grant(
+        session,
+        delivery_id,
+        scope.view_ids,
+        scope.acknowledge_ids,
+    )
+    delivery = acknowledge_delivery(
+        session,
+        delivery.id,
+        body.expectedVersion,
+        audit_actor(user),
+        idempotency_key=idempotency_key,
+        actor_id=user["oid"],
+    )
+    mailbox = session.get(Mailbox, delivery.mailbox_id)
+    return _delivery_data(delivery, mailbox, utc_now())
+
+
+@app.post("/api/v1/deliveries/{delivery_id}/reopen")
+def reopen(
+    delivery_id: str,
+    body: ReopenRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = _require_delivery_grant(
+        session,
+        delivery_id,
+        scope.view_ids,
+        scope.reopen_ids,
+    )
+    delivery = reopen_delivery(
+        session,
+        delivery.id,
+        body.expectedVersion,
+        audit_actor(user),
+        body.reason,
+        actor_id=user["oid"],
+    )
+    mailbox = session.get(Mailbox, delivery.mailbox_id)
+    return _delivery_data(delivery, mailbox, utc_now())
+
+
+@app.get("/api/v1/history")
+def history(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    search: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    is_super_admin = resolve_application_access(session, user).is_super_administrator
+    if not scope.history_all_ids and not scope.history_own_ids:
+        if is_super_admin:
+            return {"items": [], "serverTime": _iso(utc_now())}
+        raise WorkflowError(403, "mailbox_scope_required", "No history grants are assigned to this account.")
+    query = (
+        select(AuditEvent)
+        .options(joinedload(AuditEvent.delivery).joinedload(Delivery.mailbox))
+        .join(AuditEvent.delivery)
+        .where(or_(
+            Delivery.mailbox_id.in_(scope.history_all_ids) if scope.history_all_ids else False,
+            and_(
+                Delivery.mailbox_id.in_(scope.history_own_ids),
+                AuditEvent.actor_id == user["oid"],
+            ) if scope.history_own_ids else False,
+        ))
+        .order_by(AuditEvent.occurred_at.desc(), AuditEvent.id.desc())
+    )
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.join(Delivery.mailbox).where(or_(
+            Delivery.subject.ilike(term),
+            AuditEvent.actor.ilike(term),
+            AuditEvent.reason.ilike(term),
+            Mailbox.name.ilike(term),
+        ))
+    events = session.scalars(query.limit(limit)).unique().all()
+    return {
+        "items": [{
+            "id": event.id,
+            "deliveryId": event.delivery_id,
+            "mailboxId": event.delivery.mailbox_id,
+            "mailboxName": event.delivery.mailbox.name,
+            "subject": event.delivery.subject,
+            "actor": event.actor,
+            "eventType": event.event_type,
+            "oldState": event.old_state,
+            "newState": event.new_state,
+            "occurredAt": _iso(event.occurred_at),
+            "reason": event.reason,
+            "breached": bool(event.event_data.get("breached", False)),
+            "version": event.event_data.get("version"),
+        } for event in events],
+        "serverTime": _iso(utc_now()),
+    }
+
+

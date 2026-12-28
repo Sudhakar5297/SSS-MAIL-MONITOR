@@ -1,0 +1,151 @@
+from uuid import UUID
+
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class LocalLoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class LocalUserCreateRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=128)
+    password: str = Field(min_length=8, max_length=1024)
+    displayName: str = Field(min_length=1, max_length=200)
+    roleId: str = Field(min_length=36, max_length=36)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean.replace(".", "").replace("_", "").replace("-", "").isalnum():
+            raise ValueError("Username may contain only letters, numbers, dots, underscores, and hyphens.")
+        return clean
+
+
+class DirectBootstrapRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=128)
+    password: str = Field(min_length=8, max_length=1024)
+    displayName: str = Field(min_length=1, max_length=200)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean.replace(".", "").replace("_", "").replace("-", "").isalnum():
+            raise ValueError("Username may contain only letters, numbers, dots, underscores, and hyphens.")
+        return clean
+
+
+class AcknowledgeRequest(BaseModel):
+    expectedVersion: int = Field(ge=1)
+
+
+class ReopenRequest(BaseModel):
+    expectedVersion: int = Field(ge=1)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class RoleCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(max_length=1000)
+    permissionKeys: list[str] = Field(default_factory=list)
+
+
+class RolePermissionRequest(BaseModel):
+    permissionKeys: list[str] = Field(default_factory=list)
+
+
+class PrincipalCreateRequest(BaseModel):
+    tenantId: str = Field(min_length=36, max_length=36)
+    principalId: str = Field(min_length=36, max_length=36)
+    displayName: str = Field(min_length=1, max_length=200)
+    email: str = Field(min_length=1, max_length=254)
+
+    @field_validator("tenantId", "principalId")
+    @classmethod
+    def validate_uuid(cls, value: str) -> str:
+        try:
+            return str(UUID(value))
+        except ValueError as error:
+            raise ValueError("Must be a UUID.") from error
+
+
+class PrincipalRoleRequest(BaseModel):
+    roleId: str = Field(min_length=36, max_length=36)
+
+
+class PrincipalRolesUpdateRequest(BaseModel):
+    roleIds: list[str] = Field(default_factory=list)
+
+
+class ApplicationSettingsRequest(BaseModel):
+    settings: dict[str, Any]
+
+
+class ConnectorCredentialsRequest(BaseModel):
+    tenantId: str = Field(min_length=36, max_length=36)
+    clientId: str = Field(min_length=36, max_length=36)
+    clientSecret: str = Field(min_length=1, max_length=4096)
+    pollIntervalSeconds: int = Field(default=60, ge=10, le=3600)
+
+    @field_validator("tenantId", "clientId")
+    @classmethod
+    def validate_uuid(cls, value: str) -> str:
+        try:
+            return str(UUID(value))
+        except ValueError as error:
+            raise ValueError("Must be a UUID.") from error
+
+
+class ConnectorTestRequest(BaseModel):
+    mailboxEmail: str = Field(min_length=3, max_length=254)
+    folderId: str = Field(min_length=1, max_length=512)
+
+
+class ConnectorMailboxRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=160)
+    email: str = Field(min_length=3, max_length=254)
+    category: str = Field(min_length=1, max_length=40)
+    folderId: str = Field(min_length=1, max_length=512)
+    folderName: str = Field(min_length=1, max_length=160)
+    initialSyncFrom: str = Field(min_length=20, max_length=40)
+    acknowledgementMinutes: int = Field(default=5, ge=1, le=1440)
+    supervisorAlertMinutes: int = Field(default=10, ge=1, le=1440)
+    repeatMinutes: int = Field(default=5, ge=1, le=1440)
+
+
+class ConnectorMailboxUpdateRequest(BaseModel):
+    enabled: bool
+
+
+class MailboxGrantCreateRequest(BaseModel):
+    tenantId: str = Field(min_length=36, max_length=36)
+    principalType: str = Field(default="user")
+    principalId: str = Field(min_length=36, max_length=36)
+    mailboxId: str = Field(min_length=1, max_length=36)
+    role: str
+    canViewMail: bool = True
+    canAcknowledge: bool = False
+    canReopen: bool = False
+    canExport: bool = False
+    canConfigure: bool = False
+
+    @field_validator("tenantId", "principalId")
+    @classmethod
+    def validate_uuid(cls, value: str) -> str:
+        try:
+            return str(UUID(value))
+        except ValueError as error:
+            raise ValueError("Must be a UUID.") from error
+
+
+class MailboxGrantUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    canViewMail: bool | None = None
+    canAcknowledge: bool | None = None
+    canReopen: bool | None = None
+    canExport: bool | None = None
+    canConfigure: bool | None = None
