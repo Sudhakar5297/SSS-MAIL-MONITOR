@@ -1,5 +1,5 @@
 import { InteractionRequiredAuthError } from '@azure/msal-browser'
-import { getDirectAccessToken, directAuthEnabled } from './direct.js'
+import { authMode, getDirectAccessToken, hasDirectSession } from './direct.js'
 
 const tenantId = import.meta.env.VITE_ENTRA_TENANT_ID?.trim() ?? ''
 const clientId = import.meta.env.VITE_ENTRA_CLIENT_ID?.trim() ?? ''
@@ -32,7 +32,9 @@ export function setMsalInstance(instance) {
 }
 
 export async function getApiAccessToken() {
-  if (directAuthEnabled) return getDirectAccessToken()
+  if (authMode === 'direct' || (authMode === 'dual' && hasDirectSession())) {
+    return getDirectAccessToken()
+  }
   if (!msalInstance) throw new Error('Microsoft Entra sign-in is not initialized.')
   const account = msalInstance.getActiveAccount() ?? msalInstance.getAllAccounts()[0]
   if (!account) throw new Error('Sign in with Microsoft Entra to continue.')

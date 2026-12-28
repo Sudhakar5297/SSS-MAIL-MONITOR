@@ -30,6 +30,8 @@ export default function SignInScreen({
   error = '',
   setupRequired = false,
   directMode = false,
+  dualMode = false,
+  entraSetupPending = false,
   bootstrapRequired = false,
 }) {
   const [identifier, setIdentifier] = useState('')
@@ -75,11 +77,13 @@ export default function SignInScreen({
               <span className="signin-mode">
                 {creating
                   ? 'Initial Setup'
-                  : directMode
-                    ? 'Direct Sign-In'
-                    : setupRequired
-                      ? 'Configuration Required'
-                      : 'Enterprise SSO'}
+                  : dualMode
+                    ? 'Enterprise SSO & Direct Sign-In'
+                    : directMode
+                      ? 'Direct Sign-In'
+                      : setupRequired
+                        ? 'Configuration Required'
+                        : 'Enterprise SSO'}
               </span>
               <h2>
                 {creating
@@ -93,11 +97,13 @@ export default function SignInScreen({
               <p>
                 {creating
                   ? 'Create the first Super Administrator account to manage users, roles, and mailbox permissions.'
-                  : directMode
-                    ? 'Sign in using your username or work email address and password.'
-                    : setupRequired
-                      ? 'Microsoft Entra authentication is not configured for this frontend.'
-                      : 'Sign in with your Microsoft Entra organization account to access Mail Monitor.'}
+                  : dualMode
+                    ? 'Sign in with Microsoft Entra ID (SSO + MFA) or use your direct fallback credentials.'
+                    : directMode
+                      ? 'Sign in using your username or work email address and password.'
+                      : setupRequired
+                        ? 'Microsoft Entra authentication is not configured for this frontend.'
+                        : 'Sign in with your Microsoft Entra organization account to access Mail Monitor.'}
               </p>
             </div>
 
@@ -271,6 +277,13 @@ export default function SignInScreen({
                           Continue with Microsoft (Entra ID)
                         </button>
                       </>
+                    )}
+
+                    {entraSetupPending && (
+                      <div className="signin-security-note" style={{ marginTop: 12 }}>
+                        <ShieldCheck size={15} />
+                        <span>Entra ID SSO is in dual mode, awaiting <code>VITE_ENTRA_TENANT_ID</code>, <code>VITE_ENTRA_CLIENT_ID</code>, and <code>VITE_ENTRA_API_SCOPE</code> in <code>frontend/.env</code>.</span>
+                      </div>
                     )}
 
                     <div className="signin-security-note">

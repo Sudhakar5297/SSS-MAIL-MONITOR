@@ -102,6 +102,36 @@ class EntraAuthenticationTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 401)
 
+    def test_requires_mfa_when_enabled(self):
+        with patch.dict(os.environ, {"ENTRA_REQUIRE_MFA": "true"}):
+            with self.assertRaises(HTTPException) as raised:
+                auth.get_current_user(f"Bearer {self.token(amr=['pwd'])}")
+            self.assertEqual(raised.exception.status_code, 403)
+
+            mfa_user = auth.get_current_user(f"Bearer {self.token(amr=['pwd', 'mfa'])}")
+            self.assertEqual(mfa_user["preferred_username"], "operator@example.com")
+
+            acrs_user = auth.get_current_user(f"Bearer {self.token(acrs=['c1'])}")
+            self.assertEqual(acrs_user["preferred_username"], "operator@example.com")
+
+    def test_dual_mode_accepts_both_entra_and_direct_tokens(self):
+        with patch.dict(os.environ, {
+            "AUTH_MODE": "dual",
+            "DIRECT_AUTH_SIGNING_KEY": "a-local-development-signing-key-with-at-least-32-bytes",
+        }):
+            entra_user = auth.get_current_user(f"Bearer {self.token()}")
+            self.assertEqual(entra_user["preferred_username"], "operator@example.com")
+
+            user_id = str(auth.uuid5(auth.NAMESPACE_URL, "sysnet-mail-monitor-local:local.operator"))
+            direct_response = auth.issue_local_access_token_for_identity(
+                "local.operator",
+                "Local Operator",
+                user_id,
+            )
+            direct_user = auth.get_current_user(f"Bearer {direct_response['accessToken']}")
+            self.assertEqual(direct_user["preferred_username"], "local.operator")
+            self.assertEqual(direct_user["tid"], auth.LOCAL_TENANT_ID)
+
 
 class DirectAuthenticationTests(unittest.TestCase):
     def setUp(self):
@@ -152,6 +182,10 @@ class DirectAuthenticationTests(unittest.TestCase):
 
     def test_direct_auth_is_rejected_outside_development(self):
         with patch.dict(os.environ, {"APP_ENV": "production"}):
+            with self.assertRaises(RuntimeError):
+                auth.get_auth_mode()
+
+        with patch.dict(os.environ, {"APP_ENV": "production", "AUTH_MODE": "dual"}):
             with self.assertRaises(RuntimeError):
                 auth.get_auth_mode()
 

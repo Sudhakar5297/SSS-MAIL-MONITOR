@@ -24,6 +24,7 @@ class EntraSettings:
     tenant_id: str
     audience: str
     required_scope: str
+    require_mfa: bool = False
 
     @property
     def issuer(self) -> str:
@@ -41,22 +42,39 @@ class DirectAuthSettings:
 
 def get_auth_mode() -> str:
     mode = os.getenv("AUTH_MODE", "entra").strip().lower()
-    if mode not in {"entra", "direct"}:
-        raise RuntimeError("AUTH_MODE must be 'entra' or 'direct'.")
-    if mode == "direct" and os.getenv("APP_ENV", "development").strip().lower() != "development":
-        raise RuntimeError("Direct authentication is only available when APP_ENV=development.")
+    if mode not in {"entra", "direct", "dual"}:
+        raise RuntimeError("AUTH_MODE must be 'entra', 'direct', or 'dual'.")
+    if mode in {"direct", "dual"} and os.getenv("APP_ENV", "development").strip().lower() != "development":
+        raise RuntimeError("Direct and dual authentication are only available when APP_ENV=development.")
     return mode
 
 
+def is_direct_auth_enabled(mode: str | None = None) -> bool:
+    current = mode or get_auth_mode()
+    return current in {"direct", "dual"}
+
+
+def is_entra_auth_enabled(mode: str | None = None) -> bool:
+    current = mode or get_auth_mode()
+    return current in {"entra", "dual"}
+
+
 def get_direct_auth_settings() -> DirectAuthSettings:
-    if get_auth_mode() != "direct":
+    if not is_direct_auth_enabled():
         raise RuntimeError("Direct authentication is not enabled.")
     signing_key = os.getenv("DIRECT_AUTH_SIGNING_KEY", "")
     if not signing_key:
-        raise RuntimeError("DIRECT_AUTH_SIGNING_KEY is required in direct auth mode.")
+        raise RuntimeError("DIRECT_AUTH_SIGNING_KEY is required in direct or dual auth mode.")
     if len(signing_key.encode("utf-8")) < 32:
         raise RuntimeError("DIRECT_AUTH_SIGNING_KEY must be at least 32 bytes.")
     return DirectAuthSettings(signing_key)
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def get_entra_settings() -> EntraSettings | None:
@@ -77,6 +95,7 @@ def get_entra_settings() -> EntraSettings | None:
         tenant_id=tenant_id,
         audience=audience,
         required_scope=required_scope,
+        require_mfa=_env_flag("ENTRA_REQUIRE_MFA", False),
     )
 
 
@@ -190,34 +209,30 @@ def _get_local_current_user(token: str) -> dict:
 
 
 
-def get_current_user(
-    authorization: Annotated[str | None, Header()] = None,
-) -> dict:
-    mode = get_auth_mode()
-    if mode == "direct":
-        if not authorization:
-            raise _unauthorized("A local development access token is required.")
-        scheme, separator, token = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not separator or not token.strip():
-            raise _unauthorized("A local development access token is required.")
-        return _get_local_current_user(token.strip())
+def _has_mfa_claim(claims: dict) -> bool:
+    amr = claims.get("amr")
+    if isinstance(amr, list) and any(str(method).strip().lower() == "mfa" for method in amr):
+        return True
+    acrs = claims.get("acrs")
+    if isinstance(acrs, list) and any(str(value).strip() for value in acrs):
+        return True
+    if isinstance(acrs, str) and acrs.strip():
+        return True
+    return False
 
+
+def _get_entra_current_user(token: str) -> dict:
     settings = get_entra_settings()
     if settings is None:
         raise HTTPException(
             status_code=503,
             detail="Microsoft Entra API authentication is not configured.",
         )
-    if not authorization:
-        raise _unauthorized()
-    scheme, separator, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not separator or not token.strip():
-        raise _unauthorized()
 
     try:
-        signing_key = _jwks_client(settings.jwks_uri).get_signing_key_from_jwt(token.strip())
+        signing_key = _jwks_client(settings.jwks_uri).get_signing_key_from_jwt(token)
         claims = jwt.decode(
-            token.strip(),
+            token,
             signing_key.key,
             algorithms=["RS256"],
             audience=settings.audience,
@@ -237,11 +252,16 @@ def get_current_user(
     scopes = claims.get("scp")
     if not isinstance(scopes, str) or settings.required_scope not in scopes.split():
         raise HTTPException(status_code=403, detail="The access token does not include the required API scope.")
+    if settings.require_mfa and not _has_mfa_claim(claims):
+        raise HTTPException(
+            status_code=403,
+            detail="Multi-factor authentication (MFA) is required.",
+        )
     try:
         claims["oid"] = str(UUID(claims["oid"]))
         claims["tid"] = str(UUID(claims["tid"]))
     except (ValueError, TypeError) as error:
-        raise _unauthorized()
+        raise _unauthorized() from error
     group_ids = claims.get("groups", [])
     if group_ids is None:
         group_ids = []
@@ -252,6 +272,44 @@ def get_current_user(
     except (ValueError, TypeError) as error:
         raise _unauthorized() from error
     return claims
+
+
+def _is_local_token_candidate(token: str) -> bool:
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.InvalidTokenError as error:
+        raise _unauthorized("The access token is malformed.") from error
+    return header.get("alg") == "HS256"
+
+
+def get_current_user(
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict:
+    mode = get_auth_mode()
+    if not authorization:
+        detail = (
+            "A local development access token is required."
+            if mode == "direct"
+            else "A valid Microsoft Entra access token is required."
+        )
+        raise _unauthorized(detail)
+    scheme, separator, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not separator or not token.strip():
+        detail = (
+            "A local development access token is required."
+            if mode == "direct"
+            else "A valid Microsoft Entra access token is required."
+        )
+        raise _unauthorized(detail)
+
+    clean_token = token.strip()
+    if mode == "direct":
+        return _get_local_current_user(clean_token)
+    if mode == "entra":
+        return _get_entra_current_user(clean_token)
+    if _is_local_token_candidate(clean_token):
+        return _get_local_current_user(clean_token)
+    return _get_entra_current_user(clean_token)
 
 
 def audit_actor(user: dict) -> str:

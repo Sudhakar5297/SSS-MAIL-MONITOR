@@ -3,20 +3,21 @@ import { createRoot } from 'react-dom/client'
 import { MsalProvider } from '@azure/msal-react'
 import { PublicClientApplication } from '@azure/msal-browser'
 import './index.css'
+import './theme.css'
 import App from './App.jsx'
 import SignInScreen from './components/SignInScreen.jsx'
 import { entraReady, msalConfig, setMsalInstance } from './auth/entra.js'
-import { directAuthEnabled } from './auth/direct.js'
+import { authMode, entraAuthEnabled } from './auth/direct.js'
 
 const root = createRoot(document.getElementById('root'))
 
-if (directAuthEnabled) {
+if (authMode === 'direct' || (authMode === 'dual' && !entraReady)) {
   root.render(
     <StrictMode>
       <App />
     </StrictMode>,
   )
-} else if (!entraReady) {
+} else if (entraAuthEnabled && !entraReady) {
   root.render(<SignInScreen setupRequired />)
 } else {
   const msalInstance = new PublicClientApplication(msalConfig)

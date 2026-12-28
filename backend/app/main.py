@@ -33,6 +33,8 @@ from .auth import (
     get_direct_auth_settings,
     get_current_user,
     hash_local_password,
+    is_direct_auth_enabled,
+    is_entra_auth_enabled,
     issue_local_access_token_for_identity,
     verify_local_password,
 )
@@ -161,9 +163,10 @@ def _try_graph_settings_from_worker() -> GraphSettings | None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if get_auth_mode() == "entra":
+    mode = get_auth_mode()
+    if is_entra_auth_enabled(mode):
         get_entra_settings()
-    else:
+    if is_direct_auth_enabled(mode):
         get_direct_auth_settings()
     if APP_ENV == "production":
         raise RuntimeError(
@@ -465,7 +468,7 @@ def local_login(
     body: LocalLoginRequest,
     session: Annotated[Session, Depends(get_db)],
 ):
-    if get_auth_mode() != "direct":
+    if not is_direct_auth_enabled():
         raise WorkflowError(404, "direct_auth_unavailable", "Direct sign-in is not enabled.")
     identifier = body.username.strip().casefold()
     local_user = session.scalar(
@@ -571,7 +574,7 @@ def bootstrap_direct_user(
     body: DirectBootstrapRequest,
     session: Annotated[Session, Depends(get_db)],
 ):
-    if get_auth_mode() != "direct":
+    if not is_direct_auth_enabled():
         raise WorkflowError(404, "direct_auth_unavailable", "Direct sign-in is not enabled.")
     if session.scalar(select(func.count()).select_from(LocalUser)):
         raise WorkflowError(409, "bootstrap_complete", "A direct user already exists.")

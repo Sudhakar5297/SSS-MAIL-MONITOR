@@ -1,7 +1,14 @@
 const DIRECT_TOKEN_KEY = 'sysnet-mail-monitor.direct-token'
 const DIRECT_ACCOUNT_KEY = 'sysnet-mail-monitor.direct-account'
 
-export const directAuthEnabled = import.meta.env.VITE_AUTH_MODE?.trim().toLowerCase() === 'direct'
+export const authMode = import.meta.env.VITE_AUTH_MODE?.trim().toLowerCase() || 'entra'
+export const directAuthEnabled = authMode === 'direct' || authMode === 'dual'
+export const entraAuthEnabled = authMode === 'entra' || authMode === 'dual'
+export const dualAuthEnabled = authMode === 'dual'
+
+export function hasDirectSession() {
+  return Boolean(sessionStorage.getItem(DIRECT_TOKEN_KEY))
+}
 
 export function getDirectAccessToken() {
   const token = sessionStorage.getItem(DIRECT_TOKEN_KEY)

@@ -767,3 +767,10 @@ a { color: inherit; text-decoration: none; }
   .signin-auth-heading h2 { font-size: 1.55rem; }
   .signin-auth-footer { flex-direction: column; align-items: center; text-align: center; }
 }
+/* Keep the top bar and sidebar still; only the page content scrolls */
+@media (min-width: 801px) {
+  #root .app-shell { display: flex; flex-direction: column; height: 100vh; min-height: 0; overflow: hidden; }
+  #root .app-body { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  #root .sidebar { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow-y: auto; }
+  #root .main-content { height: 100%; min-height: 0; overflow-y: auto; }
+}

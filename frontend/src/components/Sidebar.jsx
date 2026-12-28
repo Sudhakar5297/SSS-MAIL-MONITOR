@@ -1,41 +1,64 @@
-import { Activity, Archive, Cable, LayoutDashboard, Mail, Monitor, Settings, Settings2 } from 'lucide-react'
+import { Activity, Archive, Cable, LayoutDashboard, Monitor, Settings, Settings2 } from 'lucide-react'
 
-const items = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'pending', label: 'Pending Emails', icon: Mail },
-  { id: 'mailboxes', label: 'Mailbox View', icon: Archive },
-  { id: 'tv', label: 'TV Display', icon: Monitor },
-  { id: 'history', label: 'History & Audit', icon: Activity },
-  { id: 'connector', label: 'Mailbox Connector', icon: Cable },
-  { id: 'settings', label: 'Settings', icon: Settings },
-  { id: 'admin', label: 'Administration', icon: Settings2 },
+const sections = [
+  {
+    title: 'Monitoring',
+    items: [
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+      { id: 'mailboxes', label: 'Mailbox View', icon: Archive },
+      { id: 'tv', label: 'TV Display', icon: Monitor },
+      { id: 'history', label: 'History & Audit', icon: Activity },
+    ],
+  },
+  {
+    title: 'Management',
+    items: [
+      { id: 'connector', label: 'Mailbox Connector', icon: Cable },
+      { id: 'settings', label: 'Admin Settings', icon: Settings },
+      { id: 'admin', label: 'Administration', icon: Settings2 },
+    ],
+  },
 ]
 
-export default function Sidebar({ activeView, onNavigate, pendingCount, overdueCount, connectedCount, totalMailboxes, sourceMode, permissions = {} }) {
-  const fullyConnected = totalMailboxes > 0 && connectedCount === totalMailboxes
+export default function Sidebar({ activeView, onNavigate, permissions = {} }) {
   const hasAppSettings = Boolean(permissions.canViewSettings || permissions.canManageAccess)
-  const visibleItems = items.filter(({ id }) =>
-    (!['dashboard', 'pending', 'mailboxes'].includes(id) || permissions.canViewMail || (id === 'dashboard' && (permissions.canViewAggregate || hasAppSettings || permissions.canViewConnector))) &&
-    (id !== 'tv' || permissions.canViewAggregate) &&
-    (id !== 'admin' || permissions.canConfigure) &&
-    (id !== 'connector' || permissions.canViewConnector || permissions.canConfigure) &&
-    (id !== 'settings' || hasAppSettings || permissions.canConfigure) &&
-    (id !== 'history' || permissions.canViewHistory),
-  )
+
+  const canSee = {
+    dashboard: permissions.canViewMail || permissions.canViewAggregate || hasAppSettings || permissions.canViewConnector,
+    mailboxes: permissions.canViewMail,
+    tv: permissions.canViewAggregate,
+    history: permissions.canViewHistory,
+    connector: permissions.canViewConnector || permissions.canConfigure,
+    settings: hasAppSettings || permissions.canConfigure,
+    admin: permissions.canConfigure,
+  }
+
   return (
     <aside className="sidebar">
-      <div className="sidebar-section-label">WORKSPACE</div>
-      <nav className="sidebar-nav" aria-label="Main navigation">
-        {visibleItems.map(({ id, label, icon: Icon }) => (
-          <button key={id} className={`nav-item ${activeView === id ? 'active' : ''}`} aria-current={activeView === id ? 'page' : undefined} onClick={() => onNavigate(id)}>
-            <Icon size={17} strokeWidth={1.9} /><span>{label}</span>
-            {id === 'pending' && pendingCount > 0 && <span className={`nav-badge ${overdueCount ? 'danger' : ''}`}>{pendingCount}</span>}
-          </button>
-        ))}
+      <nav aria-label="Main navigation">
+        {sections.map(({ title, items }) => {
+          const visible = items.filter(({ id }) => canSee[id])
+          if (!visible.length) return null
+          return (
+            <div key={title} style={{ marginBottom: 20 }}>
+              <div className="sidebar-section-label">{title}</div>
+              <div className="sidebar-nav">
+                {visible.map(({ id, label, icon: Icon }) => (
+                  <button key={id} type="button" className={`nav-item ${activeView === id ? 'active' : ''}`} aria-current={activeView === id ? 'page' : undefined} onClick={() => onNavigate(id)}>
+                    <Icon size={17} strokeWidth={1.9} />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )
+        })}
       </nav>
-      <div className="sidebar-bottom">
-        <div className={`sidebar-health ${fullyConnected ? '' : 'health-warning'}`}><span className="health-icon"><Activity size={15} /></span><div><b>{fullyConnected ? 'All sources healthy' : sourceMode === 'unconfigured' ? 'No live source' : 'Source attention'}</b><span>{connectedCount} / {totalMailboxes} healthy</span></div></div>
-        <div className="sidebar-version">SYSNET ONE <span>·</span> Operations Console</div>
+      <div className="sidebar-nav" style={{ marginTop: 'auto', paddingTop: 12, borderTop: '1px solid rgba(255, 255, 255, 0.18)' }}>
+        <button type="button" className={`nav-item ${activeView === 'account' ? 'active' : ''}`} aria-current={activeView === 'account' ? 'page' : undefined} onClick={() => onNavigate('account')}>
+          <Settings size={17} strokeWidth={1.9} />
+          <span>Settings</span>
+        </button>
       </div>
     </aside>
   )

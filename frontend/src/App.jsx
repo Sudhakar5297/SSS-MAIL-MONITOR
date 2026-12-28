@@ -1,24 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Check, Clock3, Mail, Search, ShieldCheck } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Check, ShieldCheck } from 'lucide-react'
 import { EventType, InteractionStatus } from '@azure/msal-browser'
 import { useIsAuthenticated, useMsal } from '@azure/msal-react'
 import Navbar from './components/Navbar.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import KpiStrip from './components/KpiStrip.jsx'
-import MailboxGrid from './components/MailboxGrid.jsx'
-import MailboxDetail from './components/MailboxDetail.jsx'
-import AttentionTable from './components/AttentionTable.jsx'
+import DashboardView from './components/DashboardView.jsx'
+import MailboxView from './components/MailboxView.jsx'
+import AdminView from './components/AdminView.jsx'
+import OutlookFallback from './components/OutlookFallback.jsx'
 import TvDisplayView from './components/TvDisplayView.jsx'
 import AuditHistoryView from './components/AuditHistoryView.jsx'
 import SignInScreen from './components/SignInScreen.jsx'
 import ForgotPasswordScreen from './components/ForgotPasswordScreen.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import MailboxConnectorView from './components/MailboxConnectorView.jsx'
+import AccountSettingsView from './components/AccountSettingsView.jsx'
 import { acknowledgeDelivery, ApiError, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
-import { apiTokenRequest, loginRequest } from './auth/entra.js'
+import { apiTokenRequest, entraReady, loginRequest } from './auth/entra.js'
 import {
   createFirstDirectAccount,
   directAuthEnabled,
+  dualAuthEnabled,
   getDirectAccount,
   getDirectBootstrapStatus,
   signInDirect,
@@ -66,52 +69,14 @@ const emptyDashboard = () => ({
   },
 })
 
-function AdminView({ mailboxes, connectedCount }) {
-  const [query, setQuery] = useState('')
-  const visible = mailboxes.filter((mailbox) => `${mailbox.name} ${mailbox.email} ${mailbox.category}`.toLowerCase().includes(query.toLowerCase()))
-  const defaultSla = mailboxes.length ? Math.round(mailboxes[0].ackSlaSeconds / 60) : null
-
-  return <section className="admin-view">
-    <div className="page-intro"><div><span className="eyebrow">SYSTEM CONFIGURATION</span><h1>Administration</h1><p>Mailbox inventory and current policy. Configuration changes are not enabled.</p></div></div>
-    <div className="admin-settings-grid">
-      <article className="panel setting-card"><div className="setting-icon"><Clock3 size={18} /></div><div className="setting-heading"><h2>Acknowledgement SLA</h2><p>Configured per source mailbox after policy approval.</p></div><div className="sla-setting-value"><b>{defaultSla ?? '—'}</b><span>{defaultSla ? 'minutes' : 'not set'}</span></div><div className="setting-foot setting-foot-warning"><span className="setting-warning-dot" /> No source mailbox policy configured <span className="setting-foot-copy">Due time is stored for each delivery</span></div></article>
-      <article className="panel setting-card"><div className="setting-icon green"><ShieldCheck size={18} /></div><div className="setting-heading"><h2>Mailbox connectivity</h2><p>Health reflects the most recent successful Graph folder sync.</p></div><div className="connection-setting"><b>{connectedCount} / {mailboxes.length}</b><span>Sources</span></div><div className="setting-foot setting-foot-warning"><span className="setting-warning-dot" /> Configure only approved mailbox scopes <span className="setting-foot-copy">Onboarding is managed outside this view</span></div></article>
-    </div>
-    <section className="panel admin-mailboxes"><div className="panel-heading attention-heading"><div><h2>Monitored source mailbox inventory</h2><p>{mailboxes.length} configured source mailboxes</p></div><label className="history-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search mailboxes" /></label></div>
-      <div className="table-scroll"><table className="attention-table admin-table"><thead><tr><th>Mailbox</th><th>Email address</th><th>Category</th><th>Connection</th><th>Acknowledgement SLA</th></tr></thead><tbody>
-        {visible.map((mailbox) => <tr key={mailbox.id}><td><span className="admin-mailbox-name"><span className="admin-mail-icon"><Mail size={14} /></span>{mailbox.name}</span></td><td>{mailbox.email}</td><td><span className="category-tag">{mailbox.category}</span></td><td><span className={`health-state ${mailbox.healthStatus === 'healthy' ? 'healthy' : 'warning'}`}><span className="setting-warning-dot" /> {mailbox.healthStatus === 'healthy' ? 'Connected' : mailbox.healthStatus === 'error' ? 'Sync error' : 'Graph not configured'}</span></td><td><span className="policy-label"><Clock3 size={13} /> {Math.round(mailbox.ackSlaSeconds / 60)} min</span></td></tr>)}
-      </tbody></table>{visible.length === 0 && <div className="table-empty"><b>{mailboxes.length ? 'No matching mailboxes' : 'No source mailboxes configured'}</b></div>}</div>
-      <div className="table-footer"><span>Showing <b>{visible.length}</b> of {mailboxes.length} mailboxes</span><span>Mailbox onboarding and policy editing are not enabled</span></div>
-    </section>
-  </section>
-}
-
-function OutlookFallback({ email, onClose }) {
-  useEffect(() => {
-    const closeOnEscape = (event) => { if (event.key === 'Escape') onClose() }
-    window.addEventListener('keydown', closeOnEscape)
-    return () => window.removeEventListener('keydown', closeOnEscape)
-  }, [onClose])
-
-  if (!email) return null
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
-    <section className="email-modal" role="dialog" aria-modal="true" aria-labelledby="outlook-modal-title">
-      <header className="modal-header"><div><span className="eyebrow">OUTLOOK SEARCH DETAILS</span><h2 id="outlook-modal-title">No Outlook link is available</h2></div><button className="modal-close" onClick={onClose} aria-label="Close details">×</button></header>
-      <div className="outlook-fallback-note">Search for this message in Outlook using the exact details below. Opening or replying to it does not acknowledge it; acknowledge it explicitly in the portal after review.</div>
-      <div className="modal-message-meta"><div><span>Mailbox</span><b>{email.mailboxName}</b><small>{email.mailboxEmail}</small></div><div><span>From</span><b>{email.senderName}</b><small>{email.senderAddress}</small></div><div><span>Subject</span><b>{email.subject}</b></div><div><span>Received</span><b>{new Date(email.receivedAt).toLocaleString()}</b></div></div>
-      <footer className="modal-footer"><span><Clock3 size={14} /> No message body or attachment is stored in this portal.</span><button className="export-button" onClick={onClose}>Close</button></footer>
-    </section>
-  </div>
-}
-
-function MonitorApp({ account, onSignOut }) {
+function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled }) {
   const [dashboard, setDashboard] = useState(null)
   const [emails, setEmails] = useState([])
   const [detailEmails, setDetailEmails] = useState([])
   const [history, setHistory] = useState([])
   const [nextCursor, setNextCursor] = useState(null)
   const [acknowledgingIds, setAcknowledgingIds] = useState([])
-  const [activeView, setActiveView] = useState('dashboard')
+  const [activeView, setActiveView] = useState(() => localStorage.getItem('startPage') || 'dashboard')
   const [selectedId, setSelectedId] = useState('')
   const [now, setNow] = useState(initialClientTime)
   const serverOffset = useRef(0)
@@ -207,8 +172,6 @@ function MonitorApp({ account, onSignOut }) {
     return () => window.clearTimeout(timer)
   }, [toast])
 
-  const mailboxLookup = useMemo(() => Object.fromEntries((dashboard?.mailboxes ?? []).map((mailbox) => [mailbox.id, mailbox])), [dashboard])
-  const selectedMailbox = mailboxLookup[selectedId] ?? dashboard?.mailboxes?.[0]
   const stats = dashboard ? {
     totalMailboxes: dashboard.totalMailboxes,
     receivedToday: dashboard.receivedToday,
@@ -277,20 +240,19 @@ function MonitorApp({ account, onSignOut }) {
 
   const pageTitles = {
     dashboard: ['Operations dashboard', 'Mailbox acknowledgement status · server-polled every 5 seconds'],
-    pending: ['Pending emails', 'Every unacknowledged delivery, ordered by SLA risk'],
     mailboxes: ['Mailbox view', 'Select a shared inbox to inspect its current status'],
     settings: ['Settings', 'Application configuration and required controls'],
     connector: ['Mailbox Connector', 'Microsoft 365 ingestion setup'],
   }
 
   return <div className="app-shell">
-    <Navbar lastUpdated={lastUpdated} overdueCount={dashboard?.overdueCount ?? 0} pendingCount={dashboard?.pendingCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode ?? 'unavailable'} onRefresh={refresh} refreshing={refreshing} userName={account.name || account.username} userEmail={account.username} onSignOut={onSignOut} />
+    <Navbar lastUpdated={lastUpdated} overdueCount={dashboard?.overdueCount ?? 0} pendingCount={dashboard?.pendingCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode ?? 'unavailable'} onRefresh={refresh} refreshing={refreshing} userName={account.name || account.username} userEmail={account.username} onSignOut={onSignOut} userRole={account.role || account.roles?.join(', ')} />
     <div className="app-body">
       <Sidebar activeView={activeView} onNavigate={setActiveView} pendingCount={dashboard?.pendingCount ?? 0} overdueCount={dashboard?.overdueCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode} permissions={dashboard?.permissions} />
       <main className="main-content">
         <div className="main-inner">
           {error && <div className="api-error" role="alert"><b>Monitor API unavailable or stale</b><span>{error}</span><button onClick={refresh}>Retry</button></div>}
-          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={directAuthEnabled} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} /> : activeView === 'admin' ? <AdminView mailboxes={dashboard.mailboxes} connectedCount={dashboard.connectedMailboxes} /> : dashboard.permissions?.aggregateOnly ? <>
+          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} /> : activeView === 'admin' ? <AdminView mailboxes={dashboard.mailboxes} connectedCount={dashboard.connectedMailboxes} /> : dashboard.permissions?.aggregateOnly ? <>
             <div className="page-intro"><div><span className="eyebrow">MANAGEMENT VIEW</span><h1>Mailbox overview</h1><p>Aggregate status only. Message details and actions are not available to this account.</p></div></div><KpiStrip stats={stats} />
           </> : !dashboard.permissions?.canViewMail ? <>
             <div className="page-intro">
@@ -309,14 +271,12 @@ function MonitorApp({ account, onSignOut }) {
             <KpiStrip stats={stats} />
           </> : <>
             <div className="page-intro"><div><span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'NO LIVE SOURCE' : dashboard.sourceMode === 'degraded' ? 'SOURCE ATTENTION' : 'LIVE API'}</span><h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1><p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p></div><div className="intro-time"><span className={`health-state ${dashboard.sourceMode === 'live' ? 'healthy' : 'warning'}`}><i /> {dashboard.sourceMode === 'unconfigured' ? 'No live source available' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}</span><b>{new Date(now).toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })} · {dashboard.reportTimezone}</b></div></div>
-            <KpiStrip stats={stats} />
-            {activeView === 'pending' ? <AttentionTable rows={emails} now={now} onAcknowledge={acknowledge} acknowledgingIds={acknowledgingIds} mailboxPermissions={mailboxPermissions} hasMore={Boolean(nextCursor)} onLoadMore={loadMore} title="All pending emails" subtitle="Unacknowledged deliveries · overdue emails are prioritized" /> : <>
-              <div className={`workspace-split ${activeView === 'mailboxes' ? 'mailbox-view-split' : ''}`}>
-                <MailboxGrid mailboxes={dashboard.mailboxes} selectedId={selectedMailbox?.id} onSelect={setSelectedId} />
-                <MailboxDetail mailbox={selectedMailbox} emails={detailEmails} now={now} onAcknowledge={acknowledge} onOpen={openOutlook} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions[selectedMailbox?.id] ?? {}} />
-              </div>
-              {activeView === 'dashboard' && <AttentionTable rows={emails} now={now} onAcknowledge={acknowledge} acknowledgingIds={acknowledgingIds} mailboxPermissions={mailboxPermissions} hasMore={Boolean(nextCursor)} onLoadMore={loadMore} />}
-            </>}
+            {activeView !== 'mailboxes' && <KpiStrip stats={stats} />}
+            {activeView === 'mailboxes' ? (
+              <MailboxView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onConnect={dashboard.permissions?.canViewConnector ? () => setActiveView('connector') : undefined} onAcknowledge={acknowledge} onOpen={openOutlook} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} />
+            ) : (
+              <DashboardView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onOpen={openOutlook} hasMore={Boolean(nextCursor)} onLoadMore={loadMore} />
+            )}
           </>}
           <footer className="app-footer"><span>© 2026 SYSNET ONE <i /> Mail Monitoring Centre</span><span><ShieldCheck size={13} /> {dashboard?.sourceMode === 'unconfigured' ? 'No live mailbox source' : 'Authenticated monitor data'}</span></footer>
         </div>
@@ -383,7 +343,7 @@ function EntraApp() {
   return <MonitorApp account={account} onSignOut={signOut} />
 }
 
-function DirectAuthApp() {
+function DirectAuthApp({ entraSetupPending = false }) {
   const [account, setAccount] = useState(getDirectAccount)
   const [signInError, setSignInError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -443,6 +403,8 @@ function DirectAuthApp() {
   if (!account) {
     return <SignInScreen
       directMode
+      dualMode={entraSetupPending}
+      entraSetupPending={entraSetupPending}
       onLocalSignIn={signIn}
       onCreateFirstDirectAccount={createFirstAccount}
       bootstrapRequired={bootstrapRequired && bootstrapChecked}
@@ -451,10 +413,130 @@ function DirectAuthApp() {
       error={signInError}
     />
   }
-  return <MonitorApp account={account} onSignOut={signOut} />
+  return <MonitorApp account={account} onSignOut={signOut} isDirectSession />
+}
+
+function DualAuthApp() {
+  const { instance, accounts, inProgress } = useMsal()
+  const isAuthenticated = useIsAuthenticated()
+  const entraAccount = instance.getActiveAccount() ?? accounts[0]
+  const [directAccount, setDirectAccount] = useState(getDirectAccount)
+  const [signInError, setSignInError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [bootstrapRequired, setBootstrapRequired] = useState(false)
+  const [bootstrapChecked, setBootstrapChecked] = useState(false)
+  const [forgotPassword, setForgotPassword] = useState(false)
+
+  useEffect(() => {
+    if (entraAccount && instance.getActiveAccount() !== entraAccount) {
+      instance.setActiveAccount(entraAccount)
+    }
+  }, [entraAccount, instance])
+
+  useEffect(() => {
+    const callbackId = instance.addEventCallback((message) => {
+      if (message.eventType === EventType.LOGIN_FAILURE || message.eventType === EventType.ACQUIRE_TOKEN_FAILURE) {
+        setSignInError(message.error?.message ?? 'Microsoft Entra sign-in failed.')
+      }
+    })
+    return () => {
+      if (callbackId) instance.removeEventCallback(callbackId)
+    }
+  }, [instance])
+
+  useEffect(() => {
+    let active = true
+    getDirectBootstrapStatus()
+      .then((status) => {
+        if (active) setBootstrapRequired(!status.hasUsers)
+      })
+      .catch((error) => {
+        if (active) setSignInError(error instanceof Error ? error.message : 'Unable to check direct-account setup.')
+      })
+      .finally(() => {
+        if (active) setBootstrapChecked(true)
+      })
+    return () => { active = false }
+  }, [])
+
+  const signInEntra = async () => {
+    setSignInError('')
+    try {
+      await instance.loginRedirect({
+        scopes: [...new Set([...loginRequest.scopes, ...apiTokenRequest.scopes])],
+      })
+    } catch (error) {
+      setSignInError(error instanceof Error ? error.message : 'Unable to start Microsoft Entra sign-in.')
+    }
+  }
+
+  const signInDirectUser = async (username, password) => {
+    setSignInError('')
+    setBusy(true)
+    try {
+      setDirectAccount(await signInDirect(username, password))
+    } catch (error) {
+      setSignInError(error instanceof Error ? error.message : 'Direct sign-in failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const createFirstAccount = async (username, password, displayName) => {
+    setSignInError('')
+    setBusy(true)
+    try {
+      setDirectAccount(await createFirstDirectAccount(username, password, displayName))
+      setBootstrapRequired(false)
+    } catch (error) {
+      setSignInError(error instanceof Error ? error.message : 'First account creation failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const signOutDirectSession = () => {
+    signOutDirect()
+    setDirectAccount(null)
+  }
+
+  const signOutEntraSession = async () => {
+    await instance.logoutRedirect({ account: entraAccount })
+  }
+
+  if (forgotPassword) {
+    return <ForgotPasswordScreen
+      directMode
+      tenantId={import.meta.env.VITE_ENTRA_TENANT_ID}
+      onBack={() => setForgotPassword(false)}
+    />
+  }
+
+  if (directAccount) {
+    return <MonitorApp account={directAccount} onSignOut={signOutDirectSession} isDirectSession />
+  }
+
+  if (isAuthenticated && entraAccount) {
+    return <MonitorApp account={entraAccount} onSignOut={signOutEntraSession} isDirectSession={false} />
+  }
+
+  return <SignInScreen
+    directMode
+    dualMode
+    onSignIn={signInEntra}
+    onLocalSignIn={signInDirectUser}
+    onCreateFirstDirectAccount={createFirstAccount}
+    bootstrapRequired={bootstrapRequired && bootstrapChecked}
+    onForgotPassword={() => setForgotPassword(true)}
+    busy={busy || inProgress !== InteractionStatus.None}
+    error={signInError}
+  />
 }
 
 function App() {
+  if (dualAuthEnabled) {
+    return entraReady ? <DualAuthApp /> : <DirectAuthApp entraSetupPending />
+  }
   return directAuthEnabled ? <DirectAuthApp /> : <EntraApp />
 }
 

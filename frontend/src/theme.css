@@ -1,0 +1,62 @@
+/* Graphite and cobalt theme. Import after index.css. */
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
+
+:root {
+  --ink: #111827;
+  --muted: #5f6b7a;
+  --line: #e3e6ea;
+  --canvas: #f4f5f7;
+  --chrome: #111827;
+  --accent: #2563eb;
+  --accent-dark: #1d4ed8;
+}
+
+body, #root, #root button, #root input, #root select, #root textarea {
+  font-family: 'IBM Plex Sans', 'Segoe UI', sans-serif;
+}
+body, #root .app-shell, #root .app-body, #root .main-content { background: var(--canvas); color: var(--ink); }
+
+/* Top bar and sidebar */
+#root .topbar { background: var(--chrome); border-bottom: 1px solid #252e3d; box-shadow: none; }
+#root .sidebar { background: var(--chrome); border-right: 1px solid #252e3d; }
+#root .sidebar-section-label { color: #7d899b; font-size: 11px; font-weight: 600; }
+#root .nav-item { color: #c5ccd8; border-radius: 6px; border: 0; }
+#root .nav-item:hover { background: #1f2937; color: #fff; }
+#root .nav-item.active { background: var(--accent); color: #fff; box-shadow: none; }
+#root .brand-mark { background: var(--accent); border: 0; color: #fff; }
+
+/* Page headings */
+#root .page-intro h1 { font-size: 26px; font-weight: 700; color: var(--ink); }
+#root .page-intro p, #root .panel-heading p { color: var(--muted); }
+#root .eyebrow { color: var(--accent); font-weight: 600; }
+
+/* Cards */
+#root .panel { background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: none; }
+#root .panel h2 { font-weight: 600; color: var(--ink); }
+
+/* Tables */
+#root .attention-table th, #root .connector-table-head {
+  background: #f8f9fb; color: var(--muted); font-size: 12px; font-weight: 600;
+}
+#root .attention-table td, #root .connector-table-row { border-bottom: 1px solid var(--line); font-size: 13px; }
+#root .attention-table tbody tr:hover, #root .connector-table-row:hover { background: #f5f8ff; }
+
+/* Form controls */
+#root input:not([type='checkbox']):not([type='radio']), #root select, #root textarea {
+  border: 1px solid #cdd2da; border-radius: 6px; background-color: #fff; color: var(--ink);
+}
+#root .history-search input, #root .history-search input:focus { border: 0; }
+#root input[type='checkbox'] { accent-color: var(--accent); }
+#root :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Buttons */
+#root .rbac-save-button, #root .rbac-add-button, #root .settings-save-bar button,
+#root .connector-form-actions button:not(.secondary), #root .users-form-actions button[type='submit'] {
+  background: var(--accent); border: 1px solid var(--accent); color: #fff; border-radius: 6px; font-weight: 600;
+}
+#root .rbac-save-button:hover, #root .rbac-add-button:hover { background: var(--accent-dark); }
+#root .export-button { background: #fff; border: 1px solid #cdd2da; color: var(--ink); border-radius: 6px; }
+#root button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Tabs */
+#root .settings-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
