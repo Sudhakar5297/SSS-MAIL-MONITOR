@@ -11,7 +11,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@12
 
 from backend.app.auth import LOCAL_TENANT_ID
 from backend.app.database import Base
-from backend.app.main import configure_connector_mailbox, delete_connector_mailbox
+from backend.app.main import configure_connector_mailbox, connector_status, delete_connector_mailbox
 from backend.app.models import AlertSchedule, AuditEvent, Delivery, GraphSyncCursor, Mailbox, MailboxGrant
 from backend.app.schemas import ConnectorMailboxRequest
 from backend.app.workflow import WorkflowError
@@ -184,6 +184,38 @@ class ConnectorMailboxTests(unittest.TestCase):
         self.assertEqual(self.session.scalar(select(func.count()).select_from(Delivery)), 0)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(AlertSchedule)), 0)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(AuditEvent)), 0)
+
+    def test_connector_status_groups_subfolders_per_mailbox(self):
+        mailbox = self.create_mailbox()
+        self.session.add_all([
+            GraphSyncCursor(
+                id="c-root",
+                mailbox_id=mailbox.id,
+                folder_id="inbox",
+                folder_name="Inbox",
+                initial_sync_from=datetime(2026, 12, 22, tzinfo=timezone.utc),
+                enabled=True,
+                include_subfolders=True,
+            ),
+            GraphSyncCursor(
+                id="c-sub",
+                mailbox_id=mailbox.id,
+                folder_id="sub-1",
+                folder_name="Urgent",
+                initial_sync_from=datetime(2026, 12, 22, tzinfo=timezone.utc),
+                enabled=True,
+                include_subfolders=False,
+            ),
+        ])
+        self.session.commit()
+
+        with patch("backend.app.main._require_application_permission") as mock_perm:
+            mock_perm.return_value.is_admin_or_super = True
+            status = connector_status(self.session, self.user)
+
+        self.assertEqual(len(status["mailboxes"]), 1)
+        self.assertTrue(status["mailboxes"][0]["includeSubfolders"])
+        self.assertEqual(status["mailboxes"][0]["subfolderCount"], 1)
 
 
 if __name__ == "__main__":

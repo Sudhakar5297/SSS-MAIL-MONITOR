@@ -124,6 +124,11 @@ class ConnectorTestRequest(BaseModel):
     folderId: str = Field(min_length=1, max_length=512)
 
 
+class MailboxAssignmentItem(BaseModel):
+    principalRowId: str = Field(min_length=1, max_length=36)
+    role: str = Field(default="engineer")
+
+
 class ConnectorMailboxRequest(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     email: str = Field(min_length=3, max_length=254)
@@ -134,6 +139,8 @@ class ConnectorMailboxRequest(BaseModel):
     acknowledgementMinutes: int = Field(default=5, ge=1, le=1440)
     supervisorAlertMinutes: int = Field(default=10, ge=1, le=1440)
     repeatMinutes: int = Field(default=5, ge=1, le=1440)
+    includeSubfolders: bool = False
+    assignedGrants: list[MailboxAssignmentItem] = Field(default_factory=list)
 
 
 class ConnectorMailboxUpdateRequest(BaseModel):
@@ -143,6 +150,8 @@ class ConnectorMailboxUpdateRequest(BaseModel):
     acknowledgementMinutes: int | None = Field(default=None, ge=1, le=1440)
     supervisorAlertMinutes: int | None = Field(default=None, ge=1, le=1440)
     repeatMinutes: int | None = Field(default=None, ge=1, le=1440)
+    includeSubfolders: bool | None = None
+    assignedGrants: list[MailboxAssignmentItem] | None = None
 
 
 class MailboxGrantCreateRequest(BaseModel):

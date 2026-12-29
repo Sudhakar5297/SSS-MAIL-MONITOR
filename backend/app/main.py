@@ -77,7 +77,7 @@ from .schemas import (
     RolePermissionRequest,
     RoleUpdateRequest,
 )
-from .graph_sync import GraphClient, GraphSettings, GraphSyncError, run_worker
+from .graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, run_worker, sync_folder
 from .workflow import WorkflowError, acknowledge_delivery, reopen_delivery
 
 
@@ -690,6 +690,29 @@ def list_local_users(
     roles_by_principal = {}
     for assignment in assignments:
         roles_by_principal.setdefault(assignment.principal_id, []).append(assignment.role_id)
+
+    user_ids = [item.id for item in local_users]
+    grants = session.scalars(
+        select(MailboxGrant)
+        .options(joinedload(MailboxGrant.mailbox))
+        .where(
+            MailboxGrant.tenant_id == LOCAL_TENANT_ID,
+            MailboxGrant.principal_type == "user",
+            MailboxGrant.principal_id.in_(user_ids),
+            MailboxGrant.deleted_at.is_(None),
+            MailboxGrant.enabled.is_(True),
+        )
+    ).all() if user_ids else []
+    mailboxes_by_user: dict[str, list[dict[str, str]]] = {}
+    for grant in grants:
+        if grant.mailbox and grant.mailbox.deleted_at is None:
+            mailboxes_by_user.setdefault(grant.principal_id, []).append({
+                "id": grant.mailbox.id,
+                "name": grant.mailbox.name,
+                "email": grant.mailbox.email,
+                "role": grant.role,
+            })
+
     return {
         "isAdminOrSuper": access.is_admin_or_super,
         "users": [
@@ -704,6 +727,7 @@ def list_local_users(
                     principal_by_identity.get(item.id),
                     [],
                 ),
+                "allottedMailboxes": mailboxes_by_user.get(item.id, []),
             }
             for item in local_users
         ],
@@ -851,10 +875,68 @@ def connector_status(
     if not show_deleted:
         query = query.where(Mailbox.deleted_at.is_(None))
     cursors = session.scalars(query).all()
+    mailbox_ids = [cursor.mailbox.id for cursor in cursors]
+    grants_by_mailbox: dict[str, list[dict[str, str]]] = {}
+    if mailbox_ids:
+        principals = session.scalars(
+            select(RbacPrincipal).where(RbacPrincipal.deleted_at.is_(None), RbacPrincipal.enabled.is_(True))
+        ).all()
+        principal_row_by_key = {(p.tenant_id, p.principal_id): p.id for p in principals}
+        active_grants = session.scalars(
+            select(MailboxGrant).where(
+                MailboxGrant.mailbox_id.in_(mailbox_ids),
+                MailboxGrant.principal_type == "user",
+                MailboxGrant.deleted_at.is_(None),
+                MailboxGrant.enabled.is_(True),
+            )
+        ).all()
+        for grant in active_grants:
+            row_id = principal_row_by_key.get((grant.tenant_id, grant.principal_id))
+            if row_id:
+                grants_by_mailbox.setdefault(grant.mailbox_id, []).append({
+                    "principalRowId": row_id,
+                    "role": grant.role,
+                })
     try:
         poll_interval = int(values.get("GRAPH_POLL_INTERVAL_SECONDS", "60"))
     except ValueError:
         poll_interval = 60
+    grouped_cursors: dict[str, list[GraphSyncCursor]] = {}
+    for cursor in cursors:
+        grouped_cursors.setdefault(cursor.mailbox.id, []).append(cursor)
+
+    mailbox_rows = []
+    for mailbox_id, mb_cursors in grouped_cursors.items():
+        primary = next((c for c in mb_cursors if c.include_subfolders), None) or next(
+            (c for c in mb_cursors if c.folder_id.lower() == "inbox"), mb_cursors[0]
+        )
+        mb = primary.mailbox
+        last_sync = max(
+            (c.last_successful_sync_at for c in mb_cursors if c.last_successful_sync_at is not None),
+            default=None,
+        )
+        last_err = next((c.last_error for c in mb_cursors if c.last_error), None)
+        mailbox_rows.append({
+            "id": mb.id,
+            "name": mb.name,
+            "email": mb.email,
+            "category": mb.category,
+            "folderId": primary.folder_id,
+            "folderName": primary.folder_name,
+            "includeSubfolders": any(c.include_subfolders for c in mb_cursors),
+            "subfolderCount": max(0, len(mb_cursors) - 1),
+            "enabled": any(c.enabled for c in mb_cursors) and mb.enabled,
+            "healthStatus": mb.health_status,
+            "acknowledgementMinutes": max(1, mb.ack_sla_seconds // 60),
+            "supervisorAlertMinutes": max(1, mb.supervisor_alert_seconds // 60),
+            "repeatMinutes": max(1, mb.alert_repeat_seconds // 60),
+            "assignedGrants": grants_by_mailbox.get(mb.id, []),
+            "lastSuccessfulSyncAt": _iso(last_sync),
+            "lastError": last_err,
+            "deletedAt": _iso(mb.deleted_at),
+            "deletedBy": mb.deleted_by,
+        })
+
     return {
         "isAdminOrSuper": access.is_admin_or_super,
         "credentials": {
@@ -867,26 +949,7 @@ def connector_status(
             ),
             "pollIntervalSeconds": poll_interval,
         },
-        "mailboxes": [
-            {
-                "id": cursor.mailbox.id,
-                "name": cursor.mailbox.name,
-                "email": cursor.mailbox.email,
-                "category": cursor.mailbox.category,
-                "folderId": cursor.folder_id,
-                "folderName": cursor.folder_name,
-                "enabled": cursor.enabled and cursor.mailbox.enabled,
-                "healthStatus": cursor.mailbox.health_status,
-                "acknowledgementMinutes": max(1, cursor.mailbox.ack_sla_seconds // 60),
-                "supervisorAlertMinutes": max(1, cursor.mailbox.supervisor_alert_seconds // 60),
-                "repeatMinutes": max(1, cursor.mailbox.alert_repeat_seconds // 60),
-                "lastSuccessfulSyncAt": _iso(cursor.last_successful_sync_at),
-                "lastError": cursor.last_error,
-                "deletedAt": _iso(cursor.mailbox.deleted_at),
-                "deletedBy": cursor.mailbox.deleted_by,
-            }
-            for cursor in cursors
-        ],
+        "mailboxes": mailbox_rows,
     }
 
 
@@ -926,6 +989,68 @@ def test_connector(
             str(error),
         ) from error
     return {"connected": True, **result}
+
+
+def _sync_mailbox_assigned_grants(
+    session: Session,
+    mailbox: Mailbox,
+    assigned_grants: list,
+    *,
+    replace: bool = False,
+) -> None:
+    desired_keys: set[tuple[str, str]] = set()
+    for item in assigned_grants:
+        if item.role not in {"engineer", "supervisor", "admin", "management_tv"}:
+            raise WorkflowError(422, "invalid_role", "Assigned grant role must be engineer, supervisor, admin, or management_tv.")
+        principal = session.get(RbacPrincipal, item.principalRowId)
+        if principal is None or principal.deleted_at is not None or not principal.enabled:
+            continue
+        desired_keys.add((principal.tenant_id, principal.principal_id))
+        senior = item.role in {"supervisor", "admin"}
+        existing_user_grant = session.scalar(
+            select(MailboxGrant).where(
+                MailboxGrant.tenant_id == principal.tenant_id,
+                MailboxGrant.principal_type == "user",
+                MailboxGrant.principal_id == principal.principal_id,
+                MailboxGrant.mailbox_id == mailbox.id,
+            )
+        )
+        if existing_user_grant is None:
+            session.add(MailboxGrant(
+                tenant_id=principal.tenant_id,
+                principal_type="user",
+                principal_id=principal.principal_id,
+                mailbox_id=mailbox.id,
+                role=item.role,
+                can_view_mail=True,
+                can_acknowledge=item.role != "management_tv",
+                can_reopen=senior,
+                can_export=senior,
+                can_configure=item.role == "admin",
+                enabled=True,
+            ))
+        else:
+            existing_user_grant.role = item.role
+            existing_user_grant.can_view_mail = True
+            existing_user_grant.can_acknowledge = item.role != "management_tv"
+            existing_user_grant.can_reopen = senior
+            existing_user_grant.can_export = senior
+            existing_user_grant.can_configure = item.role == "admin"
+            existing_user_grant.deleted_at = None
+            existing_user_grant.deleted_by = None
+            existing_user_grant.enabled = True
+
+    if replace:
+        existing_grants = session.scalars(
+            select(MailboxGrant).where(
+                MailboxGrant.mailbox_id == mailbox.id,
+                MailboxGrant.principal_type == "user",
+                MailboxGrant.deleted_at.is_(None),
+            )
+        ).all()
+        for grant in existing_grants:
+            if (grant.tenant_id, grant.principal_id) not in desired_keys:
+                grant.enabled = False
 
 
 @app.post("/api/v1/connectors/mailboxes")
@@ -1012,9 +1137,21 @@ def configure_connector_mailbox(
         folder_name=body.folderName.strip(),
         initial_sync_from=initial_sync,
         enabled=True,
+        include_subfolders=body.includeSubfolders,
     )
     session.add(cursor)
     session.flush()
+
+    if body.includeSubfolders:
+        try:
+            graph_client = GraphClient(settings)
+            new_cursors = discover_subfolder_cursors(session, graph_client, cursor)
+            for sub_cursor in new_cursors:
+                sync_folder(session, graph_client, sub_cursor)
+        except GraphSyncError:
+            pass
+
+    _sync_mailbox_assigned_grants(session, mailbox, body.assignedGrants, replace=False)
 
     existing_grant = session.scalar(
         select(MailboxGrant).where(
@@ -1061,21 +1198,34 @@ def update_connector_mailbox(
     if body.name is not None:
         mailbox.name = body.name.strip()
     if body.category is not None:
-        if body.category not in {
-            "Helpdesk",
-            "Website Sales",
-            "Critical Monitoring",
-            "Other Monitoring",
-            "Shared / General",
-        }:
+        clean_category = body.category.strip()
+        if not clean_category or len(clean_category) > 40:
             raise WorkflowError(422, "invalid_category", "The mailbox category is invalid.")
-        mailbox.category = body.category
+        mailbox.category = clean_category
     if body.acknowledgementMinutes is not None:
         mailbox.ack_sla_seconds = body.acknowledgementMinutes * 60
     if body.supervisorAlertMinutes is not None:
         mailbox.supervisor_alert_seconds = body.supervisorAlertMinutes * 60
     if body.repeatMinutes is not None:
         mailbox.alert_repeat_seconds = body.repeatMinutes * 60
+    if body.includeSubfolders is not None:
+        mb_cursors = session.scalars(
+            select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
+        ).all()
+        root_cursor = next((c for c in mb_cursors if c.folder_id.lower() == "inbox"), mb_cursors[0] if mb_cursors else None)
+        if root_cursor is not None:
+            root_cursor.include_subfolders = body.includeSubfolders
+            if body.includeSubfolders:
+                try:
+                    settings = _graph_settings_from_worker()
+                    graph_client = GraphClient(settings)
+                    new_cursors = discover_subfolder_cursors(session, graph_client, root_cursor)
+                    for sub_cursor in new_cursors:
+                        sync_folder(session, graph_client, sub_cursor)
+                except (WorkflowError, GraphSyncError):
+                    pass
+    if body.assignedGrants is not None:
+        _sync_mailbox_assigned_grants(session, mailbox, body.assignedGrants, replace=True)
     if body.enabled is not None:
         mailbox.enabled = body.enabled
         if not body.enabled:
@@ -1440,8 +1590,8 @@ def delete_rbac_role(
     role = session.get(RbacRole, role_id)
     if role is None:
         raise WorkflowError(404, "role_not_found", "Role not found.")
-    if role.is_system:
-        raise WorkflowError(409, "system_role_protected", "System roles cannot be deleted.")
+    if role.key == "super_administrator":
+        raise WorkflowError(409, "system_role_protected", "Super Administrator cannot be deleted.")
     if not access.can_manage_role(role.hierarchy_level):
         raise WorkflowError(403, "role_control_denied", "The account cannot delete this role.")
     if permanent:
@@ -2047,6 +2197,70 @@ def list_deliveries(
     }
 
 
+def _format_recipients(raw_list) -> list[str]:
+    if not isinstance(raw_list, list):
+        return []
+    result = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        addr = entry.get("emailAddress")
+        if not isinstance(addr, dict):
+            continue
+        email = addr.get("address") or ""
+        name = addr.get("name") or ""
+        if name and email and name.lower() != email.lower():
+            result.append(f"{name} <{email}>")
+        elif email or name:
+            result.append(email or name)
+    return result
+
+
+@app.get("/api/v1/deliveries/{delivery_id}/content")
+def get_delivery_content(
+    delivery_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = session.scalar(
+        select(Delivery)
+        .options(joinedload(Delivery.mailbox))
+        .where(Delivery.id == delivery_id)
+    )
+    if delivery is None or delivery.mailbox_id not in scope.view_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+
+    settings = _graph_settings_from_worker()
+    try:
+        payload = GraphClient(settings).get_message_content(
+            delivery.mailbox.email,
+            delivery.provider_message_id,
+        )
+    except GraphSyncError as error:
+        raise WorkflowError(502, "graph_fetch_failed", str(error)) from error
+
+    body_obj = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+    raw_type = str(body_obj.get("contentType", "text")).strip().lower()
+    body_type = "html" if raw_type == "html" else "text"
+    return {
+        "id": delivery.id,
+        "mailboxName": delivery.mailbox.name,
+        "mailboxEmail": delivery.mailbox.email,
+        "subject": payload.get("subject") or delivery.subject,
+        "senderName": delivery.sender_name,
+        "senderAddress": delivery.sender_address,
+        "toRecipients": _format_recipients(payload.get("toRecipients")),
+        "ccRecipients": _format_recipients(payload.get("ccRecipients")),
+        "receivedAt": _iso(delivery.received_at),
+        "bodyType": body_type,
+        "bodyContent": body_obj.get("content") or "",
+        "bodyPreview": payload.get("bodyPreview") or "",
+        "hasAttachments": bool(payload.get("hasAttachments", False)),
+        "outlookUrl": delivery.outlook_url,
+    }
+
+
 @app.post("/api/v1/deliveries/{delivery_id}/ack")
 def acknowledge(
     delivery_id: str,
@@ -2153,5 +2367,63 @@ def history(
         } for event in events],
         "serverTime": _iso(utc_now()),
     }
+
+
+@app.get("/api/v1/alerts")
+def list_alerts(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    scoped_ids = scope.view_ids | scope.aggregate_mailbox_ids
+    now = utc_now()
+    if not scoped_ids:
+        return {"items": [], "serverTime": _iso(now)}
+
+    schedules = session.scalars(
+        select(AlertSchedule)
+        .options(joinedload(AlertSchedule.delivery).joinedload(Delivery.mailbox))
+        .join(AlertSchedule.delivery)
+        .where(Delivery.mailbox_id.in_(scoped_ids))
+        .order_by(AlertSchedule.due_at.desc(), AlertSchedule.id.desc())
+        .limit(limit)
+    ).unique().all()
+
+    items = []
+    for schedule in schedules:
+        delivery = schedule.delivery
+        mailbox = delivery.mailbox
+        start_ts = schedule.dispatched_at or schedule.due_at or schedule.created_at
+        end_ts = delivery.acknowledged_at or now
+        duration_seconds = max(0, int((end_ts - start_ts).total_seconds())) if start_ts else 0
+        fix_seconds = (
+            max(0, int((delivery.acknowledged_at - start_ts).total_seconds()))
+            if delivery.acknowledged_at and start_ts
+            else None
+        )
+        items.append({
+            "id": schedule.id,
+            "deliveryId": schedule.delivery_id,
+            "mailboxId": mailbox.id,
+            "mailboxName": mailbox.name,
+            "mailboxEmail": mailbox.email,
+            "subject": delivery.subject,
+            "senderName": delivery.sender_name,
+            "senderAddress": delivery.sender_address,
+            "status": schedule.status,
+            "sequence": schedule.sequence,
+            "attempts": schedule.attempts,
+            "dueAt": _iso(schedule.due_at),
+            "dispatchedAt": _iso(schedule.dispatched_at),
+            "createdAt": _iso(schedule.created_at),
+            "acknowledgedAt": _iso(delivery.acknowledged_at),
+            "acknowledgedBy": delivery.acknowledged_by,
+            "deliveryStatus": delivery.status,
+            "lastError": schedule.last_error,
+            "alertDurationSeconds": duration_seconds,
+            "fixSeconds": fix_seconds,
+        })
+    return {"items": items, "serverTime": _iso(now)}
 
 

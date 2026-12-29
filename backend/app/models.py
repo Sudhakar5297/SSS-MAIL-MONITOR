@@ -84,6 +84,7 @@ class GraphSyncCursor(Base):
     last_successful_sync_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     last_error: Mapped[str | None] = mapped_column(String(1000))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    include_subfolders: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     mailbox: Mapped[Mailbox] = relationship(back_populates="sync_cursors")
 

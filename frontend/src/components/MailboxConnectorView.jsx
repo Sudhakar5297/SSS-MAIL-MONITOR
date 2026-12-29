@@ -13,17 +13,18 @@ import {
   ShieldCheck,
   Timer,
   Trash2,
+  Users,
   X,
 } from 'lucide-react'
 
-import MailboxGrantsPanel from './MailboxGrantsPanel.jsx'
 import { formatAppDateTime } from '../utils/emailTime.js'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   configureConnectorCredentials,
   configureConnectorMailbox,
   deleteConnectorMailbox,
   getConnectorStatus,
+  getRbacCatalog,
   restoreConnectorMailbox,
   testConnector,
   updateConnectorMailbox,
@@ -46,11 +47,101 @@ const initialMailbox = {
   acknowledgementMinutes: 5,
   supervisorAlertMinutes: 10,
   repeatMinutes: 5,
+  includeSubfolders: true,
 }
 
-export default function MailboxConnectorView({ dashboard }) {
-  const [section, setSection] = useState('setup')
+function MailboxUserAssignmentPicker({
+  rbacCatalog,
+  selectedPrincipalIds,
+  onChangeSelectedIds,
+}) {
+  const [roleFilter, setRoleFilter] = useState('all')
+  const [userSearch, setUserSearch] = useState('')
+
+  const filteredPrincipals = useMemo(() => {
+    const principals = rbacCatalog?.principals ?? []
+    const query = userSearch.trim().toLowerCase()
+    return principals.filter((principal) => {
+      if (roleFilter !== 'all' && !(principal.roleIds ?? []).includes(roleFilter)) return false
+      if (query && !`${principal.displayName} ${principal.email}`.toLowerCase().includes(query)) return false
+      return true
+    })
+  }, [rbacCatalog?.principals, roleFilter, userSearch])
+
+  const toggle = (id) => {
+    onChangeSelectedIds(
+      selectedPrincipalIds.includes(id)
+        ? selectedPrincipalIds.filter((item) => item !== id)
+        : [...selectedPrincipalIds, id],
+    )
+  }
+
+  const selectVisible = () => {
+    const next = new Set(selectedPrincipalIds)
+    for (const principal of filteredPrincipals) next.add(principal.id)
+    onChangeSelectedIds([...next])
+  }
+
+  const clearVisible = () => {
+    const visible = new Set(filteredPrincipals.map((principal) => principal.id))
+    onChangeSelectedIds(selectedPrincipalIds.filter((id) => !visible.has(id)))
+  }
+
+  return (
+    <div className="connector-assign-box">
+      <div className="connector-assign-header">
+        <div>
+          <strong><Users size={15} /> Assign users / roles to monitor this mailbox</strong>
+          <small>Select a single user, multiple users, or filter by role. Administrator &amp; Super Administrator can view all mailboxes by default.</small>
+        </div>
+        <span className="rbac-selected-badge">{selectedPrincipalIds.length} selected</span>
+      </div>
+      <div className="connector-assign-controls">
+        <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)} aria-label="Filter users by role">
+          <option value="all">All roles</option>
+          {(rbacCatalog?.roles ?? []).map((role) => (
+            <option key={role.id} value={role.id}>{role.name}</option>
+          ))}
+        </select>
+        <input
+          type="search"
+          value={userSearch}
+          onChange={(event) => setUserSearch(event.target.value)}
+          placeholder="Search user name or email…"
+        />
+        <button type="button" className="rbac-pill-btn" onClick={selectVisible}>Select visible</button>
+        <button type="button" className="rbac-pill-btn" onClick={clearVisible}>Clear</button>
+      </div>
+      <div className="connector-assign-list">
+        {filteredPrincipals.map((principal) => {
+          const checked = selectedPrincipalIds.includes(principal.id)
+          return (
+            <label key={principal.id} className={`connector-assign-item ${checked ? 'checked' : ''}`}>
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() => toggle(principal.id)}
+              />
+              <span>
+                <b>{principal.displayName}</b>
+                <small>{principal.email}</small>
+              </span>
+            </label>
+          )
+        })}
+        {filteredPrincipals.length === 0 && (
+          <div className="connector-assign-empty">No users match the selected role or search.</div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default function MailboxConnectorView({ dashboard, initialSection = 'setup' }) {
+  const [section, setSection] = useState(initialSection)
   const [status, setStatus] = useState(null)
+  const [rbacCatalog, setRbacCatalog] = useState(null)
+  const [selectedPrincipalIds, setSelectedPrincipalIds] = useState([])
   const [showDeleted, setShowDeleted] = useState(false)
   const [credentials, setCredentials] = useState(initialCredentials)
   const [mailbox, setMailbox] = useState(initialMailbox)
@@ -83,10 +174,15 @@ export default function MailboxConnectorView({ dashboard }) {
 
   useEffect(() => {
     let active = true
-    getConnectorStatus({ includeDeleted: showDeleted })
-      .then((response) => {
+    const requests = [getConnectorStatus({ includeDeleted: showDeleted })]
+    if (dashboard.permissions?.canManageAccess) {
+      requests.push(getRbacCatalog().catch(() => null))
+    }
+    Promise.all(requests)
+      .then(([response, catalog]) => {
         if (!active) return
         setStatus(response)
+        if (catalog) setRbacCatalog(catalog)
         setCredentials((current) => ({
           ...current,
           tenantId: response.credentials.tenantId,
@@ -101,7 +197,7 @@ export default function MailboxConnectorView({ dashboard }) {
         if (active) setBusy(false)
       })
     return () => { active = false }
-  }, [showDeleted])
+  }, [showDeleted, dashboard.permissions?.canManageAccess])
 
   const changeCredential = (key, value) => {
     setCredentials((current) => ({ ...current, [key]: value }))
@@ -157,8 +253,13 @@ export default function MailboxConnectorView({ dashboard }) {
         initialSyncFrom: mailbox.initialSyncFrom.includes('Z')
           ? mailbox.initialSyncFrom
           : `${mailbox.initialSyncFrom}:00Z`,
+        assignedGrants: selectedPrincipalIds.map((principalRowId) => ({
+          principalRowId,
+          role: 'engineer',
+        })),
       })
       setSavedMailbox(result)
+      setSelectedPrincipalIds([])
       await load()
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to configure mailbox.')
@@ -182,12 +283,15 @@ export default function MailboxConnectorView({ dashboard }) {
 
   const startEdit = (item) => {
     setEditingId(item.id)
+    const assigned = item.assignedGrants ?? []
     setEditDraft({
       name: item.name,
       category: item.category,
       acknowledgementMinutes: item.acknowledgementMinutes ?? 5,
       supervisorAlertMinutes: item.supervisorAlertMinutes ?? 10,
       repeatMinutes: item.repeatMinutes ?? 5,
+      includeSubfolders: Boolean(item.includeSubfolders),
+      assignedPrincipalIds: assigned.map((g) => g.principalRowId),
     })
   }
 
@@ -195,7 +299,18 @@ export default function MailboxConnectorView({ dashboard }) {
     setBusy(true)
     setError('')
     try {
-      await updateConnectorMailbox(mailboxId, editDraft)
+      await updateConnectorMailbox(mailboxId, {
+        name: editDraft.name,
+        category: editDraft.category,
+        acknowledgementMinutes: editDraft.acknowledgementMinutes,
+        supervisorAlertMinutes: editDraft.supervisorAlertMinutes,
+        repeatMinutes: editDraft.repeatMinutes,
+        includeSubfolders: editDraft.includeSubfolders,
+        assignedGrants: (editDraft.assignedPrincipalIds ?? []).map((principalRowId) => ({
+          principalRowId,
+          role: 'engineer',
+        })),
+      })
       setEditingId('')
       setEditDraft(null)
       await load()
@@ -294,7 +409,18 @@ export default function MailboxConnectorView({ dashboard }) {
               <label>Acknowledgement threshold<input required type="number" min="1" max="1440" value={mailbox.acknowledgementMinutes} onChange={(event) => changeMailbox('acknowledgementMinutes', Number(event.target.value))} /><small>Minutes</small></label>
               <label>Supervisor alert<input required type="number" min="1" max="1440" value={mailbox.supervisorAlertMinutes} onChange={(event) => changeMailbox('supervisorAlertMinutes', Number(event.target.value))} /><small>Minutes</small></label>
               <label>Repeat interval<input required type="number" min="1" max="1440" value={mailbox.repeatMinutes} onChange={(event) => changeMailbox('repeatMinutes', Number(event.target.value))} /><small>Minutes</small></label>
+              <label style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginTop: 4 }}>
+                <input type="checkbox" style={{ width: 16, height: 16 }} checked={mailbox.includeSubfolders} onChange={(event) => changeMailbox('includeSubfolders', event.target.checked)} />
+                <span>Include all subfolders under this folder (automatically discovers &amp; syncs nested folders)</span>
+              </label>
             </div>
+            {rbacCatalog && (
+              <MailboxUserAssignmentPicker
+                rbacCatalog={rbacCatalog}
+                selectedPrincipalIds={selectedPrincipalIds}
+                onChangeSelectedIds={setSelectedPrincipalIds}
+              />
+            )}
             <div className="connector-form-actions connector-test-actions">
               <button className="secondary" disabled={busy || !configured || !mailbox.email || !mailbox.folderId} onClick={testConnection}><PlugZap size={15} /> Test Graph access</button>
               <button disabled={busy || !testMatches || !mailbox.name || !mailbox.initialSyncFrom} onClick={saveMailbox}><ShieldCheck size={15} /> Configure mailbox</button>
@@ -322,27 +448,40 @@ export default function MailboxConnectorView({ dashboard }) {
             {(status?.mailboxes ?? []).map((item) => (
               <div className={`connector-table-row ${item.deletedAt ? 'is-deleted' : ''}`} key={item.id}>
                 {editingId === item.id && editDraft ? (
-                  <div className="inline-edit-row" style={{ gridColumn: '1 / -1' }}>
-                    <input value={editDraft.name} maxLength={160} onChange={(event) => setEditDraft((current) => ({ ...current, name: event.target.value }))} placeholder="Display name" />
-                    <select value={editDraft.category} onChange={(event) => setEditDraft((current) => ({ ...current, category: event.target.value }))}>
-                      <option>Helpdesk</option>
-                      <option>Website Sales</option>
-                      <option>Critical Monitoring</option>
-                      <option>Other Monitoring</option>
-                      <option>Shared / General</option>
-                    </select>
-                    <input type="number" min="1" max="1440" value={editDraft.acknowledgementMinutes} onChange={(event) => setEditDraft((current) => ({ ...current, acknowledgementMinutes: Number(event.target.value) }))} title="Ack SLA (min)" />
-                    <input type="number" min="1" max="1440" value={editDraft.supervisorAlertMinutes} onChange={(event) => setEditDraft((current) => ({ ...current, supervisorAlertMinutes: Number(event.target.value) }))} title="Alert (min)" />
-                    <input type="number" min="1" max="1440" value={editDraft.repeatMinutes} onChange={(event) => setEditDraft((current) => ({ ...current, repeatMinutes: Number(event.target.value) }))} title="Repeat (min)" />
-                    <div className="row-action-btns">
-                      <button type="button" className="connector-btn confirm" disabled={busy || !editDraft.name.trim()} onClick={() => saveEdit(item.id)}><Check size={13} /> Save</button>
-                      <button type="button" className="connector-btn" disabled={busy} onClick={() => { setEditingId(''); setEditDraft(null) }}><X size={13} /> Cancel</button>
+                  <div style={{ gridColumn: '1 / -1', display: 'grid', gap: 12 }}>
+                    <div className="inline-edit-row">
+                      <input value={editDraft.name} maxLength={160} onChange={(event) => setEditDraft((current) => ({ ...current, name: event.target.value }))} placeholder="Display name" />
+                      <select value={editDraft.category} onChange={(event) => setEditDraft((current) => ({ ...current, category: event.target.value }))}>
+                        {editDraft.category && !['Helpdesk', 'Website Sales', 'Critical Monitoring', 'Other Monitoring', 'Shared / General'].includes(editDraft.category) && (
+                          <option value={editDraft.category}>{editDraft.category}</option>
+                        )}
+                        <option>Helpdesk</option>
+                        <option>Website Sales</option>
+                        <option>Critical Monitoring</option>
+                        <option>Other Monitoring</option>
+                        <option>Shared / General</option>
+                      </select>
+                      <input type="number" min="1" max="1440" value={editDraft.acknowledgementMinutes} onChange={(event) => setEditDraft((current) => ({ ...current, acknowledgementMinutes: Number(event.target.value) }))} title="Ack SLA (min)" />
+                      <input type="number" min="1" max="1440" value={editDraft.supervisorAlertMinutes} onChange={(event) => setEditDraft((current) => ({ ...current, supervisorAlertMinutes: Number(event.target.value) }))} title="Alert (min)" />
+                      <input type="number" min="1" max="1440" value={editDraft.repeatMinutes} onChange={(event) => setEditDraft((current) => ({ ...current, repeatMinutes: Number(event.target.value) }))} title="Repeat (min)" />
+                      <label className="inline-check"><input type="checkbox" checked={Boolean(editDraft.includeSubfolders)} onChange={(event) => setEditDraft((current) => ({ ...current, includeSubfolders: event.target.checked }))} /> Include subfolders</label>
+                      <div className="row-action-btns">
+                        <button type="button" className="connector-btn confirm" disabled={busy || !editDraft.name.trim()} onClick={() => saveEdit(item.id)}><Check size={13} /> Save</button>
+                        <button type="button" className="connector-btn" disabled={busy} onClick={() => { setEditingId(''); setEditDraft(null) }}><X size={13} /> Cancel</button>
+                      </div>
                     </div>
+                    {rbacCatalog && (
+                      <MailboxUserAssignmentPicker
+                        rbacCatalog={rbacCatalog}
+                        selectedPrincipalIds={editDraft.assignedPrincipalIds ?? []}
+                        onChangeSelectedIds={(ids) => setEditDraft((current) => ({ ...current, assignedPrincipalIds: ids }))}
+                      />
+                    )}
                   </div>
                 ) : (
                   <>
                     <span data-label="Mailbox"><b>{item.name}</b><small>{item.email}{item.deletedAt ? ' · Soft deleted' : ''}</small></span>
-                    <span data-label="Folder">{item.folderName}<small>{item.folderId}</small></span>
+                    <span data-label="Folder">{item.folderName}<small>{item.folderId}{item.includeSubfolders ? ` · +${item.subfolderCount ?? 0} subfolders` : ''}</small></span>
                     <span data-label="Category">{item.category}</span>
                     <span data-label="Health" className={`connector-health ${item.healthStatus === 'healthy' ? 'healthy' : 'pending'}`}>{item.deletedAt ? 'deleted' : item.healthStatus}</span>
                     <span data-label="Last sync">{item.lastSuccessfulSyncAt ? formatAppDateTime(item.lastSuccessfulSyncAt) : 'Not synced'}</span>
@@ -387,7 +526,6 @@ export default function MailboxConnectorView({ dashboard }) {
             {!status?.mailboxes.length && <div className="connector-empty"><Timer size={18} /> No source mailbox has been configured.</div>}
           </div>
         </section>
-        {dashboard.permissions?.canManageAccess && <MailboxGrantsPanel refreshKey={status?.mailboxes.length} />}
       </>
     )}
   </section>

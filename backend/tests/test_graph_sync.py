@@ -10,7 +10,7 @@ from sqlalchemy.pool import StaticPool
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/sysnet_mail_monitor")
 
 from backend.app.database import Base
-from backend.app.graph_sync import GraphClient, GraphSettings, GraphSyncError, sync_folder
+from backend.app.graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, sync_folder
 from backend.app.models import AlertSchedule, AuditEvent, Delivery, GraphSyncCursor, Mailbox, OutboxEvent
 
 
@@ -294,6 +294,27 @@ class GraphSyncTests(unittest.TestCase):
         self.assertEqual(sent_delivery.sender_address, "")
         self.assertFalse(sent_delivery.is_read)
         self.assertEqual(sync_delivery.received_at, self.now)
+
+    def test_discovers_and_creates_subfolder_cursors_without_duplicates(self):
+        self.cursor.include_subfolders = True
+        self.session.commit()
+
+        class SubfolderClient(FakeGraphClient):
+            def list_child_folders(self, _mailbox_email, _folder_id):
+                return [
+                    {"id": "sub-1", "displayName": "Urgent"},
+                    {"id": "sub-2", "displayName": "Urgent/Tier2"},
+                ]
+
+        client = SubfolderClient([])
+        created = discover_subfolder_cursors(self.session, client, self.cursor)
+        self.assertEqual(len(created), 2)
+        self.assertEqual(self.session.scalar(select(func.count()).select_from(GraphSyncCursor)), 3)
+
+        # Second discovery run should not create duplicates
+        created_again = discover_subfolder_cursors(self.session, client, self.cursor)
+        self.assertEqual(len(created_again), 0)
+        self.assertEqual(self.session.scalar(select(func.count()).select_from(GraphSyncCursor)), 3)
 
 
 if __name__ == "__main__":

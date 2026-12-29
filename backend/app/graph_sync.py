@@ -195,6 +195,21 @@ class GraphClient:
         })
         return self._read_json(request, retry=True)
 
+    def get_message_content(self, mailbox_email: str, provider_message_id: str) -> dict:
+        mailbox = quote(mailbox_email, safe="")
+        message_id = quote(provider_message_id, safe="")
+        query = urlencode({
+            "$select": "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,bodyPreview,hasAttachments,webLink",
+        })
+        url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}?{query}"
+        self._validate_graph_url(url)
+        request = Request(url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "application/json",
+            "Prefer": 'IdType="ImmutableId"',
+        })
+        return self._read_json(request, retry=True)
+
     def test_mailbox_access(self, mailbox_email: str, folder_id: str) -> dict:
         mailbox = quote(mailbox_email, safe="")
         folder = quote(folder_id, safe="")
@@ -227,6 +242,50 @@ class GraphClient:
             "folderName": folder_payload.get("displayName") or folder_id,
             "messageReadAccess": True,
         }
+
+    def list_child_folders(self, mailbox_email: str, folder_id: str) -> list[dict]:
+        mailbox = quote(mailbox_email, safe="")
+        collected: list[dict] = []
+        seen: set[str] = set()
+        queue: list[tuple[str, str]] = [(folder_id, "")]
+
+        while queue:
+            current_id, parent_path = queue.pop(0)
+            encoded_folder = quote(current_id, safe="")
+            query = urlencode({"$select": "id,displayName,childFolderCount", "$top": "100"})
+            url: str | None = f"{GRAPH_ROOT}/users/{mailbox}/mailFolders/{encoded_folder}/childFolders?{query}"
+
+            while url:
+                self._validate_graph_url(url)
+                request = Request(url, headers={
+                    "Authorization": f"Bearer {self._get_token()}",
+                    "Accept": "application/json",
+                    "Prefer": 'IdType="ImmutableId"',
+                })
+                payload = self._read_json(request, retry=True)
+                folders = payload.get("value")
+                if not isinstance(folders, list):
+                    raise GraphSyncError("Microsoft Graph returned an invalid childFolders response.")
+                for item in folders:
+                    if not isinstance(item, dict):
+                        continue
+                    sub_id = item.get("id")
+                    if not isinstance(sub_id, str) or not sub_id or sub_id in seen:
+                        continue
+                    seen.add(sub_id)
+                    raw_name = item.get("displayName")
+                    display_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else sub_id
+                    full_name = f"{parent_path}/{display_name}" if parent_path else display_name
+                    collected.append({
+                        "id": sub_id,
+                        "displayName": full_name[:160],
+                    })
+                    if item.get("childFolderCount", 0) > 0:
+                        queue.append((sub_id, full_name))
+                next_link = payload.get("@odata.nextLink")
+                url = next_link if isinstance(next_link, str) and next_link else None
+
+        return collected
 
 
 def _parse_received_at(value) -> datetime:
@@ -427,13 +486,77 @@ def _record_sync_error(session: Session, cursor_id: str, error: GraphSyncError) 
     session.commit()
 
 
+def discover_subfolder_cursors(
+    session: Session,
+    graph_client: GraphClient,
+    parent_cursor: GraphSyncCursor,
+) -> list[GraphSyncCursor]:
+    subfolders = graph_client.list_child_folders(
+        parent_cursor.mailbox.email,
+        parent_cursor.folder_id,
+    )
+    if not subfolders:
+        return []
+    existing_ids = set(session.scalars(
+        select(GraphSyncCursor.folder_id).where(
+            GraphSyncCursor.mailbox_id == parent_cursor.mailbox_id
+        )
+    ).all())
+    created: list[GraphSyncCursor] = []
+    for sub in subfolders:
+        if sub["id"] in existing_ids:
+            continue
+        cursor = GraphSyncCursor(
+            id=str(uuid4()),
+            mailbox_id=parent_cursor.mailbox_id,
+            folder_id=sub["id"],
+            folder_name=sub["displayName"],
+            initial_sync_from=parent_cursor.initial_sync_from,
+            enabled=True,
+            include_subfolders=False,
+        )
+        session.add(cursor)
+        created.append(cursor)
+        existing_ids.add(sub["id"])
+    if created:
+        session.commit()
+    return created
+
+
 def run_sync_cycle(graph_client: GraphClient) -> None:
     with SessionLocal() as session:
+        parent_cursors = session.scalars(
+            select(GraphSyncCursor)
+            .options(joinedload(GraphSyncCursor.mailbox))
+            .join(GraphSyncCursor.mailbox)
+            .where(
+                GraphSyncCursor.enabled.is_(True),
+                GraphSyncCursor.include_subfolders.is_(True),
+                Mailbox.enabled.is_(True),
+                Mailbox.deleted_at.is_(None),
+            )
+        ).all()
+        for parent in parent_cursors:
+            try:
+                discover_subfolder_cursors(session, graph_client, parent)
+            except GraphSyncError as error:
+                session.rollback()
+                LOGGER.warning(
+                    "Subfolder discovery failed for mailbox %s folder %s: %s",
+                    parent.mailbox.email,
+                    parent.folder_name,
+                    error,
+                )
+
         cursors = session.scalars(
             select(GraphSyncCursor)
             .options(joinedload(GraphSyncCursor.mailbox))
             .join(GraphSyncCursor.mailbox)
-            .where(GraphSyncCursor.enabled.is_(True), Mailbox.enabled.is_(True))
+            .where(
+                GraphSyncCursor.enabled.is_(True),
+                Mailbox.enabled.is_(True),
+                Mailbox.deleted_at.is_(None),
+            )
             .order_by(GraphSyncCursor.mailbox_id, GraphSyncCursor.folder_id)
         ).all()
         for cursor in cursors:

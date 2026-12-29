@@ -241,13 +241,15 @@ export default function SettingsView({ dashboard, directMode }) {
     </div>
     <div className="settings-tabs" role="tablist" aria-label="Settings sections">
       <button className={section === 'authentication' ? 'active' : ''} onClick={() => setSection('authentication')}><Users size={15} /> Authentication</button>
-      <button className={section === 'access' ? 'active' : ''} onClick={() => setSection('access')}><ShieldCheck size={15} /> Access</button>
+      <button className={section === 'roles' ? 'active' : ''} onClick={() => setSection('roles')}><ShieldCheck size={15} /> Roles</button>
+      <button className={section === 'create-user' ? 'active' : ''} onClick={() => setSection('create-user')}><Users size={15} /> Create User</button>
       <button className={section === 'users' ? 'active' : ''} onClick={() => setSection('users')}><Users size={15} /> Users</button>
       <button className={section === 'application' ? 'active' : ''} onClick={() => setSection('application')}><CloudCog size={15} /> Application</button>
     </div>
     {section === 'authentication' && <AuthenticationSettings dashboard={dashboard} directMode={directMode} />}
-    {section === 'access' && <AccessManagementView />}
-    {section === 'users' && <UsersManagementView />}
+    {section === 'roles' && <AccessManagementView />}
+    {section === 'create-user' && <UsersManagementView mode="create" />}
+    {section === 'users' && <UsersManagementView mode="list" />}
     {section === 'application' && <ApplicationSettings dashboard={dashboard} />}
   </section>
 }

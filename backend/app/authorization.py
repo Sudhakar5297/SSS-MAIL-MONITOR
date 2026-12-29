@@ -175,12 +175,40 @@ def resolve_mailbox_access(session: Session, user: dict) -> MailboxAccess:
 
 def resolve_effective_mailbox_access(session: Session, user: dict) -> MailboxAccess:
     app_access = resolve_application_access(session, user)
-    if not app_access.is_super_administrator:
+    if not app_access.is_admin_or_super:
         return resolve_mailbox_access(session, user)
+
+    explicit_grants = session.scalars(
+        select(MailboxGrant).where(
+            MailboxGrant.tenant_id == user["tid"],
+            MailboxGrant.principal_type == "user",
+            MailboxGrant.principal_id == user["oid"],
+            MailboxGrant.deleted_at.is_(None),
+        )
+    ).all()
+    explicit_by_mailbox = {grant.mailbox_id: grant for grant in explicit_grants}
 
     mailbox_ids = session.scalars(select(Mailbox.id).where(Mailbox.deleted_at.is_(None))).all()
     access = MailboxAccess()
     for mailbox_id in mailbox_ids:
+        grant = explicit_by_mailbox.get(mailbox_id)
+        if grant is not None:
+            if not grant.enabled:
+                continue
+            if grant.role == "management_tv":
+                if grant.can_view_mail:
+                    access.aggregate_mailbox_ids.add(mailbox_id)
+                continue
+            access.permissions[mailbox_id] = {
+                "canViewMail": grant.can_view_mail,
+                "canAcknowledge": grant.can_acknowledge,
+                "canReopen": grant.can_reopen,
+                "canExport": grant.can_export,
+                "canConfigure": grant.can_configure,
+            }
+            access.roles[mailbox_id] = {grant.role}
+            continue
+
         access.permissions[mailbox_id] = {
             "canViewMail": True,
             "canAcknowledge": True,

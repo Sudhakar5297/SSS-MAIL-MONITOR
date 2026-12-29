@@ -46,7 +46,10 @@ export const getDeliveries = (params = {}) => {
   const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value))
   return request(`/api/v1/deliveries?${query.toString()}`)
 }
+export const getDeliveryContent = (deliveryId) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/content`)
 export const getHistory = () => request('/api/v1/history')
+export const getAlerts = () => request('/api/v1/alerts')
 
 export const getApplicationSettings = () => request('/api/v1/settings')
 

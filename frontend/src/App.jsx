@@ -7,16 +7,19 @@ import Sidebar from './components/Sidebar.jsx'
 import KpiStrip from './components/KpiStrip.jsx'
 import DashboardView from './components/DashboardView.jsx'
 import MailboxView from './components/MailboxView.jsx'
-import AdminView from './components/AdminView.jsx'
 import OutlookFallback from './components/OutlookFallback.jsx'
+import EmailReaderModal from './components/EmailReaderModal.jsx'
 import TvDisplayView from './components/TvDisplayView.jsx'
 import AuditHistoryView from './components/AuditHistoryView.jsx'
+import AlertsView from './components/AlertsView.jsx'
+import ReportsView from './components/ReportsView.jsx'
+import SlaBreachesView from './components/SlaBreachesView.jsx'
 import SignInScreen from './components/SignInScreen.jsx'
 import ForgotPasswordScreen from './components/ForgotPasswordScreen.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import MailboxConnectorView from './components/MailboxConnectorView.jsx'
 import AccountSettingsView from './components/AccountSettingsView.jsx'
-import { acknowledgeDelivery, ApiError, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
+import { acknowledgeDelivery, ApiError, getAlerts, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
 import { DEFAULT_TIMEZONE, formatAppDate, formatAppTime, setActiveTimezone } from './utils/emailTime.js'
 import { apiTokenRequest, entraReady, loginRequest } from './auth/entra.js'
 import {
@@ -75,14 +78,18 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
   const [emails, setEmails] = useState([])
   const [detailEmails, setDetailEmails] = useState([])
   const [history, setHistory] = useState([])
-  const [nextCursor, setNextCursor] = useState(null)
+  const [alerts, setAlerts] = useState([])
   const [acknowledgingIds, setAcknowledgingIds] = useState([])
   const [activeView, setActiveView] = useState(() => localStorage.getItem('startPage') || 'dashboard')
   const [selectedId, setSelectedId] = useState('')
+  const [mailboxFilter, setMailboxFilter] = useState('all')
+  const [drilldownMailboxId, setDrilldownMailboxId] = useState('')
+  const [connectorSection, setConnectorSection] = useState('setup')
   const [now, setNow] = useState(initialClientTime)
   const serverOffset = useRef(0)
   const [lastUpdated, setLastUpdated] = useState('')
   const [previewEmail, setPreviewEmail] = useState(null)
+  const [readerEmail, setReaderEmail] = useState(null)
   const [toast, setToast] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -92,12 +99,15 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
     if (quiet) setRefreshing(true)
     try {
       const nextDashboard = await getDashboard()
-      const [deliveryPage, historyPage] = await Promise.all([
+      const [deliveryPage, historyPage, alertsPage] = await Promise.all([
         nextDashboard.permissions?.canViewMail
           ? getDeliveries({ status: 'pending', limit: '50' })
           : Promise.resolve({ items: [], nextCursor: null }),
         nextDashboard.permissions?.canViewHistory
           ? getHistory()
+          : Promise.resolve({ items: [] }),
+        nextDashboard.permissions?.canViewMail || nextDashboard.permissions?.canViewAggregate
+          ? getAlerts().catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
       ])
       setSelectedId((current) =>
@@ -112,8 +122,8 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
         const tail = current.filter((item) => !refreshedIds.has(item.id))
         return [...deliveryPage.items, ...tail]
       })
-      setNextCursor((current) => current ?? deliveryPage.nextCursor)
       setHistory(historyPage.items)
+      setAlerts(alertsPage.items ?? [])
       setActiveTimezone(nextDashboard.reportTimezone || DEFAULT_TIMEZONE)
       const serverTime = Date.parse(nextDashboard.serverTime)
       serverOffset.current = serverTime - Date.now()
@@ -127,7 +137,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
         setEmails([])
         setDetailEmails([])
         setHistory([])
-        setNextCursor(null)
+        setAlerts([])
         setSelectedId('')
         setLastUpdated('')
         setError('')
@@ -217,23 +227,39 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
     setToast(refreshed ? 'Dashboard refreshed' : 'Refresh failed; showing the last server snapshot.')
   }
 
-  const loadMore = async () => {
-    if (!nextCursor) return
-    try {
-      const page = await getDeliveries({ status: 'pending', limit: '50', cursor: nextCursor })
-      setEmails((current) => [...current, ...page.items])
-      setNextCursor(page.nextCursor)
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Unable to load more pending deliveries.')
-    }
-  }
-
   const openOutlook = (email) => {
     if (isSafeOutlookUrl(email.outlookUrl)) {
       window.open(email.outlookUrl, '_blank', 'noopener,noreferrer')
       return
     }
     setPreviewEmail(email)
+  }
+
+  const handleSelectKpi = (kpiKey) => {
+    if (!dashboard?.permissions?.canViewMail) {
+      if (kpiKey === 'connected' && dashboard?.permissions?.canViewConnector) {
+        setConnectorSection('connected')
+        setActiveView('connector')
+      }
+      return
+    }
+    setMailboxFilter(kpiKey)
+    setDrilldownMailboxId('')
+    setActiveView('mailboxes')
+  }
+
+  const handleDrillDown = (target, filterKey, mailboxId) => {
+    if (target === 'connector') {
+      if (dashboard?.permissions?.canViewConnector) {
+        setConnectorSection('connected')
+        setActiveView('connector')
+      }
+      return
+    }
+    if (mailboxId) setSelectedId(mailboxId)
+    setDrilldownMailboxId(mailboxId || '')
+    setMailboxFilter(filterKey || 'all')
+    setActiveView('mailboxes')
   }
 
   if (activeView === 'tv' && dashboard) {
@@ -254,8 +280,8 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
       <main className="main-content">
         <div className="main-inner">
           {error && <div className="api-error" role="alert"><b>Monitor API unavailable or stale</b><span>{error}</span><button onClick={refresh}>Retry</button></div>}
-          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} /> : activeView === 'admin' ? <AdminView mailboxes={dashboard.mailboxes} connectedCount={dashboard.connectedMailboxes} /> : dashboard.permissions?.aggregateOnly ? <>
-            <div className="page-intro"><div><span className="eyebrow">MANAGEMENT VIEW</span><h1>Mailbox overview</h1><p>Aggregate status only. Message details and actions are not available to this account.</p></div></div><KpiStrip stats={stats} />
+          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'reports' ? <ReportsView mailboxes={dashboard.mailboxes} history={history} alerts={alerts} stats={stats} reportTimezone={dashboard.reportTimezone} /> : activeView === 'breaches' ? <SlaBreachesView mailboxes={dashboard.mailboxes} emails={emails} history={history} now={now} onAcknowledge={acknowledge} onOpen={openOutlook} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} /> : activeView === 'alerts' ? <AlertsView alerts={alerts} mailboxes={dashboard.mailboxes} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} initialSection={connectorSection} /> : dashboard.permissions?.aggregateOnly ? <>
+            <div className="page-intro"><div><span className="eyebrow">MANAGEMENT VIEW</span><h1>Mailbox overview</h1><p>Aggregate status only. Message details and actions are not available to this account.</p></div></div><KpiStrip stats={stats} onSelectKpi={handleSelectKpi} />
           </> : !dashboard.permissions?.canViewMail ? <>
             <div className="page-intro">
               <div>
@@ -270,20 +296,44 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
                 {dashboard.permissions?.canManageAccess && <button className="export-button" type="button" onClick={() => setActiveView('settings')}>Manage Access &amp; Roles</button>}
               </div>
             </div>
-            <KpiStrip stats={stats} />
+            <KpiStrip stats={stats} onSelectKpi={handleSelectKpi} />
           </> : <>
-            <div className="page-intro"><div><span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'NO LIVE SOURCE' : dashboard.sourceMode === 'degraded' ? 'SOURCE ATTENTION' : 'LIVE API'}</span><h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1><p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p></div><div className="intro-time"><span className={`health-state ${dashboard.sourceMode === 'live' ? 'healthy' : 'warning'}`}><i /> {dashboard.sourceMode === 'unconfigured' ? 'No live source available' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}</span><b>{formatAppDate(now, { weekday: 'short', day: 'numeric', month: 'short' })} · {dashboard.reportTimezone}</b></div></div>
-            {activeView !== 'mailboxes' && <KpiStrip stats={stats} />}
+            <div className="page-intro">
+              <div>
+                <span className="eyebrow">SERVICE OPERATIONS <span>·</span> {dashboard.sourceMode === 'unconfigured' ? 'NO LIVE SOURCE' : dashboard.sourceMode === 'degraded' ? 'SOURCE ATTENTION' : 'LIVE API'}</span>
+                <h1>{pageTitles[activeView]?.[0] ?? 'Operations dashboard'}</h1>
+                <p>{pageTitles[activeView]?.[1] ?? 'Mailbox acknowledgement status'}</p>
+              </div>
+              <div className="intro-time">
+                <span className={`health-state ${dashboard.sourceMode === 'live' ? 'healthy' : 'warning'}`}>
+                  <i /> {dashboard.sourceMode === 'unconfigured' ? 'No live source available' : `${dashboard.connectedMailboxes} of ${dashboard.totalMailboxes} sources healthy`}
+                </span>
+                <b>{formatAppDate(now, { weekday: 'short', day: 'numeric', month: 'short' })} · {formatAppTime(now, { hour: '2-digit', minute: '2-digit', second: '2-digit' })} · {dashboard.reportTimezone}</b>
+              </div>
+            </div>
+            {activeView !== 'mailboxes' && <KpiStrip stats={stats} onSelectKpi={handleSelectKpi} />}
             {activeView === 'mailboxes' ? (
-              <MailboxView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onConnect={dashboard.permissions?.canViewConnector ? () => setActiveView('connector') : undefined} onAcknowledge={acknowledge} onOpen={openOutlook} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} />
+              <MailboxView key={`${mailboxFilter}-${drilldownMailboxId}`} mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onConnect={dashboard.permissions?.canViewConnector ? () => setActiveView('connector') : undefined} onAcknowledge={acknowledge} onOpen={openOutlook} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} filterMode={mailboxFilter} drilldownMailboxId={drilldownMailboxId} onFilterChange={(mode, mbId = '') => { setMailboxFilter(mode); setDrilldownMailboxId(mbId) }} />
             ) : (
-              <DashboardView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onOpen={openOutlook} hasMore={Boolean(nextCursor)} onLoadMore={loadMore} />
+              <DashboardView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onDrillDown={handleDrillDown} />
             )}
           </>}
           <footer className="app-footer"><span>© 2026 SYSNET ONE <i /> Mail Monitoring Centre</span><span><ShieldCheck size={13} /> {dashboard?.sourceMode === 'unconfigured' ? 'No live mailbox source' : 'Authenticated monitor data'}</span></footer>
         </div>
       </main>
     </div>
+    <EmailReaderModal
+      key={readerEmail?.id ?? 'closed'}
+      email={readerEmail}
+      canAcknowledge={Boolean(readerEmail && mailboxPermissions[readerEmail.mailboxId]?.canAcknowledge)}
+      acknowledging={Boolean(readerEmail && acknowledgingIds.includes(readerEmail.id))}
+      onAcknowledge={async (item) => {
+        await acknowledge(item)
+        setReaderEmail(null)
+      }}
+      onOpenOutlook={openOutlook}
+      onClose={() => setReaderEmail(null)}
+    />
     <OutlookFallback email={previewEmail} onClose={() => setPreviewEmail(null)} />
     {toast && <div className="toast-message" role="status"><span><Check size={14} /></span>{toast}</div>}
   </div>
