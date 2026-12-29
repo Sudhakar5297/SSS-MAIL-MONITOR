@@ -38,7 +38,7 @@ from .auth import (
     issue_local_access_token_for_identity,
     verify_local_password,
 )
-from .database import engine, get_db
+from .database import Base, engine, get_db
 from .models import (
     AlertSchedule,
     ApplicationSetting,
@@ -187,27 +187,30 @@ async def lifespan(_app: FastAPI):
         "no",
     }
     if engine.dialect.name == "postgresql":
+        Base.metadata.create_all(engine)
         with engine.begin() as conn:
-            conn.execute(text(
-                "ALTER TABLE mail_monitor.deliveries "
-                "ADD COLUMN IF NOT EXISTS to_recipients VARCHAR(2000)"
-            ))
-            conn.execute(text(
-                "ALTER TABLE mail_monitor.deliveries "
-                "ADD COLUMN IF NOT EXISTS cc_recipients VARCHAR(2000)"
-            ))
-            conn.execute(text(
-                "ALTER TABLE mail_monitor.deliveries "
-                "ADD COLUMN IF NOT EXISTS claimed_by_id VARCHAR(200)"
-            ))
-            conn.execute(text(
-                "ALTER TABLE mail_monitor.deliveries "
-                "ADD COLUMN IF NOT EXISTS claimed_by_name VARCHAR(200)"
-            ))
-            conn.execute(text(
-                "ALTER TABLE mail_monitor.deliveries "
-                "ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ"
-            ))
+            for ddl in (
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.graph_sync_cursors ADD COLUMN IF NOT EXISTS include_subfolders BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE IF EXISTS mail_monitor.rbac_roles ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.rbac_roles ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.rbac_principals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.rbac_principals ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.rbac_principal_roles ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.rbac_principal_roles ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.mailbox_grants ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.mailbox_grants ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS folder_name VARCHAR(160)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS deleted_by VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS to_recipients VARCHAR(2000)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS cc_recipients VARCHAR(2000)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS claimed_by_id VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS claimed_by_name VARCHAR(200)",
+                "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ",
+            ):
+                conn.execute(text(ddl))
     if auto_start_worker and engine.dialect.name == "postgresql":
         stop_event = threading.Event()
         worker_thread = threading.Thread(
