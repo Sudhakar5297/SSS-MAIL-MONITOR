@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
 import MailboxGrid from './MailboxGrid.jsx'
-import { isLate, waitText } from '../utils/emailTime.js'
+import { isLate, isPendingWindow, waitText } from '../utils/emailTime.js'
 
 function MailboxSummary({ mailbox, emails, now, onDrillDown }) {
   if (!mailbox) return null
   const mine = emails.filter((email) => email.mailboxEmail === mailbox.email)
   const oldest = [...mine].sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt))[0]
+  const pendingCount = mine.filter((email) => isPendingWindow(email, mailbox, now)).length
+  const overdueCount = mine.filter((email) => isLate(email, mailbox, now)).length
   const items = [
     { key: 'received_today', label: 'Received today', value: mailbox.receivedToday ?? '—', target: 'mailboxes' },
-    { key: 'pending', label: 'Pending', value: mine.length >= 100 ? '100+' : mine.length, target: 'mailboxes' },
-    { key: 'overdue', label: 'Overdue', value: mine.filter((email) => isLate(email, mailbox, now)).length, target: 'mailboxes' },
+    { key: 'pending', label: 'Pending', value: pendingCount, target: 'mailboxes' },
+    { key: 'overdue', label: 'Overdue', value: overdueCount, target: 'mailboxes' },
     { key: 'pending', label: 'Oldest waiting', value: oldest ? waitText(oldest, now) : 'None', target: 'mailboxes' },
     { key: 'connector_policy', label: 'Response target', value: `${Math.round(mailbox.ackSlaSeconds / 60)} min`, target: 'connector' },
     { key: 'connector_status', label: 'Connection', value: mailbox.healthStatus === 'healthy' ? 'Connected' : mailbox.healthStatus === 'error' ? 'Sync error' : 'Not configured', target: 'connector' },

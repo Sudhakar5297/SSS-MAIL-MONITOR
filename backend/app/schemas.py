@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -183,4 +183,31 @@ class MailboxGrantUpdateRequest(BaseModel):
     canReopen: bool | None = None
     canExport: bool | None = None
     canConfigure: bool | None = None
-    canConfigure: bool | None = None
+
+
+class ReplyAttachmentItem(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    contentType: str = Field(default="application/octet-stream", max_length=120)
+    contentBytes: str = Field(min_length=1)
+
+
+class DeliveryReplyRequest(BaseModel):
+    mode: Literal["reply", "reply_all", "forward"]
+    to: list[str] = Field(default_factory=list)
+    cc: list[str] = Field(default_factory=list)
+    bcc: list[str] = Field(default_factory=list)
+    subject: str = Field(min_length=1, max_length=998)
+    body: str = Field(min_length=1, max_length=100000)
+    attachments: list[ReplyAttachmentItem] = Field(default_factory=list)
+    acknowledgeAfterSend: bool = True
+
+
+class DeliveryTicketRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    priority: Literal["low", "medium", "high", "urgent"] = "medium"
+    category: str = Field(default="Support", max_length=120)
+    notes: str = Field(default="", max_length=4000)
+
+
+class BulkDeliveryActionRequest(BaseModel):
+    deliveryIds: list[str] = Field(min_length=1, max_length=200)

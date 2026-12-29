@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from dotenv import dotenv_values
 from sqlalchemy import and_, case, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
@@ -58,6 +58,7 @@ from .models import (
 from .schemas import (
     AcknowledgeRequest,
     ApplicationSettingsRequest,
+    BulkDeliveryActionRequest,
     ConnectorCredentialsRequest,
     ConnectorMailboxRequest,
     ConnectorMailboxUpdateRequest,
@@ -73,11 +74,13 @@ from .schemas import (
     PrincipalRolesUpdateRequest,
     PrincipalUpdateRequest,
     ReopenRequest,
+    DeliveryReplyRequest,
+    DeliveryTicketRequest,
     RoleCreateRequest,
     RolePermissionRequest,
     RoleUpdateRequest,
 )
-from .graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, run_worker, sync_folder
+from .graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, reconcile_mailbox_deliveries, run_worker, sync_folder
 from .workflow import WorkflowError, acknowledge_delivery, reopen_delivery
 
 
@@ -183,6 +186,28 @@ async def lifespan(_app: FastAPI):
         "false",
         "no",
     }
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(text(
+                "ALTER TABLE mail_monitor.deliveries "
+                "ADD COLUMN IF NOT EXISTS to_recipients VARCHAR(2000)"
+            ))
+            conn.execute(text(
+                "ALTER TABLE mail_monitor.deliveries "
+                "ADD COLUMN IF NOT EXISTS cc_recipients VARCHAR(2000)"
+            ))
+            conn.execute(text(
+                "ALTER TABLE mail_monitor.deliveries "
+                "ADD COLUMN IF NOT EXISTS claimed_by_id VARCHAR(200)"
+            ))
+            conn.execute(text(
+                "ALTER TABLE mail_monitor.deliveries "
+                "ADD COLUMN IF NOT EXISTS claimed_by_name VARCHAR(200)"
+            ))
+            conn.execute(text(
+                "ALTER TABLE mail_monitor.deliveries "
+                "ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ"
+            ))
     if auto_start_worker and engine.dialect.name == "postgresql":
         stop_event = threading.Event()
         worker_thread = threading.Thread(
@@ -255,10 +280,13 @@ def _mailbox_data(
         report_timezone,
     ).astimezone(timezone.utc)
     day_end = day_start + timedelta(days=1)
+    pending_cutoff = now - timedelta(minutes=10)
 
     counts = session.execute(
         select(
-            func.count(case((Delivery.status == "pending", 1))).label("pending_count"),
+            func.count(
+                case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.due_at > now), 1))
+            ).label("pending_count"),
             func.count(
                 case((and_(Delivery.status == "pending", Delivery.due_at <= now), 1))
             ).label("overdue_count"),
@@ -275,7 +303,7 @@ def _mailbox_data(
                     1,
                 ))
             ).label("received_today"),
-        ).where(Delivery.mailbox_id == mailbox.id)
+        ).where(Delivery.mailbox_id == mailbox.id, Delivery.deleted_at.is_(None))
     ).one()
 
     sync_errors = session.scalars(
@@ -311,10 +339,13 @@ def _delivery_data(delivery: Delivery, mailbox: Mailbox, now: datetime) -> dict:
         if delivery.acknowledged_at is not None and delivery.acknowledged_at.tzinfo is None
         else delivery.acknowledged_at
     )
+    pending_cutoff = now - timedelta(minutes=10)
+    is_pending_state = delivery.status == "pending" and received_at <= pending_cutoff and due_at > now
+    is_overdue = delivery.status == "pending" and due_at <= now
     breached = (
         acknowledged_at >= due_at
         if delivery.status == "acknowledged" and acknowledged_at is not None
-        else delivery.status == "pending" and due_at <= now
+        else is_overdue
     )
     return {
         "id": delivery.id,
@@ -322,19 +353,26 @@ def _delivery_data(delivery: Delivery, mailbox: Mailbox, now: datetime) -> dict:
         "mailboxName": mailbox.name,
         "mailboxEmail": mailbox.email,
         "mailboxCategory": mailbox.category,
+        "folderName": delivery.folder_name or "Inbox",
         "subject": delivery.subject,
         "senderName": delivery.sender_name,
         "senderAddress": delivery.sender_address,
+        "toRecipients": delivery.to_recipients or "",
+        "ccRecipients": delivery.cc_recipients or "",
         "receivedAt": _iso(received_at),
         "capturedAt": _iso(delivery.captured_at),
         "dueAt": _iso(due_at),
         "isRead": delivery.is_read,
         "outlookUrl": delivery.outlook_url,
         "status": delivery.status,
-        "isOverdue": delivery.status == "pending" and due_at <= now,
+        "isPending": is_pending_state,
+        "isOverdue": is_overdue,
         "breached": breached,
         "acknowledgedAt": _iso(delivery.acknowledged_at),
         "acknowledgedBy": delivery.acknowledged_by,
+        "claimedById": delivery.claimed_by_id,
+        "claimedByName": delivery.claimed_by_name,
+        "claimedAt": _iso(delivery.claimed_at),
         "version": delivery.version,
         "reopenCycle": delivery.reopen_cycle,
     }
@@ -390,7 +428,7 @@ def _require_delivery_grant(
     permission_ids: set[str],
 ) -> Delivery:
     delivery = session.get(Delivery, delivery_id)
-    if delivery is None or delivery.mailbox_id not in mailbox_ids or delivery.mailbox_id not in permission_ids:
+    if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in mailbox_ids or delivery.mailbox_id not in permission_ids:
         raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
     return delivery
 
@@ -1100,8 +1138,19 @@ def configure_connector_mailbox(
     existing = session.scalar(
         select(Mailbox).where(Mailbox.email == body.email.strip().casefold())
     )
+    reused_cursor = None
     if existing:
-        if not existing.enabled:
+        if existing.deleted_at is not None:
+            existing.deleted_at = None
+            existing.deleted_by = None
+            existing.enabled = True
+            existing.name = body.name.strip()
+            existing.category = body.category
+            existing.health_status = "not_configured"
+            existing.ack_sla_seconds = body.acknowledgementMinutes * 60
+            existing.supervisor_alert_seconds = body.supervisorAlertMinutes * 60
+            existing.alert_repeat_seconds = body.repeatMinutes * 60
+        elif not existing.enabled:
             raise WorkflowError(409, "mailbox_disabled", "Enable this mailbox before configuring Graph sync.")
         existing_cursor = session.scalar(
             select(GraphSyncCursor).where(
@@ -1110,11 +1159,19 @@ def configure_connector_mailbox(
             )
         )
         if existing_cursor:
-            raise WorkflowError(
-                409,
-                "mailbox_folder_exists",
-                "This mailbox folder is already configured.",
-            )
+            if existing_cursor.enabled:
+                raise WorkflowError(
+                    409,
+                    "mailbox_folder_exists",
+                    "This mailbox folder is already configured.",
+                )
+            existing_cursor.folder_name = body.folderName.strip()
+            existing_cursor.initial_sync_from = initial_sync
+            existing_cursor.enabled = True
+            existing_cursor.include_subfolders = body.includeSubfolders
+            existing_cursor.delta_link = None
+            existing_cursor.last_error = None
+            reused_cursor = existing_cursor
         mailbox = existing
     else:
         mailbox = Mailbox(
@@ -1130,16 +1187,19 @@ def configure_connector_mailbox(
             alert_repeat_seconds=body.repeatMinutes * 60,
         )
         session.add(mailbox)
-    cursor = GraphSyncCursor(
-        id=str(uuid4()),
-        mailbox=mailbox,
-        folder_id=body.folderId.strip(),
-        folder_name=body.folderName.strip(),
-        initial_sync_from=initial_sync,
-        enabled=True,
-        include_subfolders=body.includeSubfolders,
-    )
-    session.add(cursor)
+    if reused_cursor is not None:
+        cursor = reused_cursor
+    else:
+        cursor = GraphSyncCursor(
+            id=str(uuid4()),
+            mailbox=mailbox,
+            folder_id=body.folderId.strip(),
+            folder_name=body.folderName.strip(),
+            initial_sync_from=initial_sync,
+            enabled=True,
+            include_subfolders=body.includeSubfolders,
+        )
+        session.add(cursor)
     session.flush()
 
     if body.includeSubfolders:
@@ -1222,6 +1282,7 @@ def update_connector_mailbox(
                     new_cursors = discover_subfolder_cursors(session, graph_client, root_cursor)
                     for sub_cursor in new_cursors:
                         sync_folder(session, graph_client, sub_cursor)
+                    reconcile_mailbox_deliveries(session, graph_client, mailbox_id)
                 except (WorkflowError, GraphSyncError):
                     pass
     if body.assignedGrants is not None:
@@ -1314,6 +1375,50 @@ def restore_connector_mailbox(
         cursor.enabled = True
     session.commit()
     return {"id": mailbox_id, "restored": True}
+
+
+@app.post("/api/v1/connectors/mailboxes/{mailbox_id}/sync")
+def sync_connector_mailbox_now(
+    mailbox_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    mailbox = session.get(Mailbox, mailbox_id)
+    if mailbox is None or mailbox.deleted_at is not None:
+        raise WorkflowError(404, "mailbox_not_found", "Mailbox not found.")
+    settings = _graph_settings_from_worker()
+    graph_client = GraphClient(settings)
+    try:
+        parents = session.scalars(
+            select(GraphSyncCursor)
+            .options(joinedload(GraphSyncCursor.mailbox))
+            .where(
+                GraphSyncCursor.mailbox_id == mailbox_id,
+                GraphSyncCursor.enabled.is_(True),
+                GraphSyncCursor.include_subfolders.is_(True),
+            )
+        ).all()
+        discovered = 0
+        for parent in parents:
+            discovered += len(discover_subfolder_cursors(session, graph_client, parent))
+        cursors = session.scalars(
+            select(GraphSyncCursor)
+            .options(joinedload(GraphSyncCursor.mailbox))
+            .where(GraphSyncCursor.mailbox_id == mailbox_id, GraphSyncCursor.enabled.is_(True))
+        ).all()
+        inserted = 0
+        for cursor in cursors:
+            inserted += sync_folder(session, graph_client, cursor)
+        reconciled = reconcile_mailbox_deliveries(session, graph_client, mailbox_id)
+    except GraphSyncError as error:
+        raise WorkflowError(502, "graph_sync_failed", str(error)) from error
+    return {
+        "id": mailbox_id,
+        "discoveredSubfolders": discovered,
+        "insertedMessages": inserted,
+        **reconciled,
+    }
 
 
 @app.get("/api/v1/settings")
@@ -1996,9 +2101,12 @@ def dashboard(
     day_end = day_start + timedelta(days=1)
 
     if scoped_mailbox_ids:
+        pending_cutoff = now - timedelta(minutes=10)
         agg = session.execute(
             select(
-                func.count(case((Delivery.status == "pending", 1))).label("pending_count"),
+                func.count(
+                    case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.due_at > now), 1))
+                ).label("pending_count"),
                 func.count(
                     case((and_(Delivery.status == "pending", Delivery.due_at <= now), 1))
                 ).label("overdue_count"),
@@ -2013,9 +2121,9 @@ def dashboard(
                     ))
                 ).label("received_today"),
                 func.count(
-                    func.distinct(case((Delivery.status == "pending", Delivery.mailbox_id)))
+                    func.distinct(case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.due_at > now), Delivery.mailbox_id)))
                 ).label("mailboxes_pending_count"),
-            ).where(Delivery.mailbox_id.in_(scoped_mailbox_ids))
+            ).where(Delivery.mailbox_id.in_(scoped_mailbox_ids), Delivery.deleted_at.is_(None))
         ).one()
         pending_count = agg.pending_count or 0
         overdue_count = agg.overdue_count or 0
@@ -2041,6 +2149,7 @@ def dashboard(
     )
     return {
         "serverTime": _iso(now),
+        "currentUserId": user["oid"],
         "reportTimezone": str(report_timezone),
         "sourceMode": _source_mode(session, scoped_mailbox_ids, connected_count),
         "totalMailboxes": len(scoped_mailbox_ids),
@@ -2137,7 +2246,7 @@ def list_deliveries(
         snapshot_at = after["snapshotAt"]
 
     query = select(Delivery).options(joinedload(Delivery.mailbox))
-    query = query.where(Delivery.mailbox_id.in_(mailbox_ids))
+    query = query.where(Delivery.mailbox_id.in_(mailbox_ids), Delivery.deleted_at.is_(None))
     if mailbox_id:
         query = query.where(Delivery.mailbox_id == mailbox_id)
     if status != "all":
@@ -2216,9 +2325,103 @@ def _format_recipients(raw_list) -> list[str]:
     return result
 
 
+def _structured_recipients(items: list | None) -> list[dict[str, str]]:
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        email_obj = item.get("emailAddress")
+        if not isinstance(email_obj, dict):
+            continue
+        address = str(email_obj.get("address") or "").strip()
+        name = str(email_obj.get("name") or "").strip()
+        if address:
+            result.append({"name": name or address, "address": address})
+    return result
+
+
 @app.get("/api/v1/deliveries/{delivery_id}/content")
 def get_delivery_content(
     delivery_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    readonly: Annotated[bool, Query()] = False,
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = session.scalar(
+        select(Delivery)
+        .options(joinedload(Delivery.mailbox))
+        .where(Delivery.id == delivery_id)
+    )
+    if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in scope.view_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+
+    settings = _graph_settings_from_worker()
+    graph = GraphClient(settings)
+    try:
+        payload = graph.get_message_content(
+            delivery.mailbox.email,
+            delivery.provider_message_id,
+        )
+    except GraphSyncError as error:
+        raise WorkflowError(502, "graph_fetch_failed", str(error)) from error
+
+    attachments: list[dict] = []
+    if payload.get("hasAttachments"):
+        try:
+            raw_atts = graph.get_message_attachments(
+                delivery.mailbox.email,
+                delivery.provider_message_id,
+            )
+            for item in raw_atts:
+                if isinstance(item, dict) and item.get("id"):
+                    attachments.append({
+                        "id": str(item["id"]),
+                        "name": str(item.get("name") or "attachment"),
+                        "contentType": str(item.get("contentType") or "application/octet-stream"),
+                        "size": int(item.get("size") or 0),
+                        "isInline": bool(item.get("isInline", False)),
+                    })
+        except GraphSyncError:
+            attachments = []
+
+    body_obj = payload.get("body") if isinstance(payload.get("body"), dict) else {}
+    raw_type = str(body_obj.get("contentType", "text")).strip().lower()
+    body_type = "html" if raw_type == "html" else "text"
+    return {
+        "id": delivery.id,
+        "mailboxName": delivery.mailbox.name,
+        "mailboxEmail": delivery.mailbox.email,
+        "messageId": payload.get("internetMessageId") or delivery.provider_message_id,
+        "providerMessageId": delivery.provider_message_id,
+        "conversationId": payload.get("conversationId") or "",
+        "subject": payload.get("subject") or delivery.subject,
+        "senderName": delivery.sender_name,
+        "senderAddress": delivery.sender_address,
+        "claimedById": delivery.claimed_by_id,
+        "claimedByName": delivery.claimed_by_name,
+        "claimedAt": _iso(delivery.claimed_at),
+        "replyToRecipients": _structured_recipients(payload.get("replyTo")),
+        "toRecipients": _format_recipients(payload.get("toRecipients")),
+        "ccRecipients": _format_recipients(payload.get("ccRecipients")),
+        "toRecipientDetails": _structured_recipients(payload.get("toRecipients")),
+        "ccRecipientDetails": _structured_recipients(payload.get("ccRecipients")),
+        "receivedAt": _iso(delivery.received_at),
+        "bodyType": body_type,
+        "bodyContent": body_obj.get("content") or "",
+        "bodyPreview": payload.get("bodyPreview") or "",
+        "hasAttachments": bool(payload.get("hasAttachments", False)),
+        "attachments": attachments,
+        "outlookUrl": delivery.outlook_url,
+    }
+
+
+@app.get("/api/v1/deliveries/{delivery_id}/attachments/{attachment_id}")
+def download_delivery_attachment(
+    delivery_id: str,
+    attachment_id: str,
     session: Annotated[Session, Depends(get_db)],
     user: Annotated[dict, Depends(get_current_user)],
 ):
@@ -2228,37 +2431,201 @@ def get_delivery_content(
         .options(joinedload(Delivery.mailbox))
         .where(Delivery.id == delivery_id)
     )
-    if delivery is None or delivery.mailbox_id not in scope.view_ids:
+    if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in scope.view_ids:
         raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
 
     settings = _graph_settings_from_worker()
     try:
-        payload = GraphClient(settings).get_message_content(
+        attachment = GraphClient(settings).get_attachment_content(
             delivery.mailbox.email,
             delivery.provider_message_id,
+            attachment_id,
         )
     except GraphSyncError as error:
         raise WorkflowError(502, "graph_fetch_failed", str(error)) from error
 
-    body_obj = payload.get("body") if isinstance(payload.get("body"), dict) else {}
-    raw_type = str(body_obj.get("contentType", "text")).strip().lower()
-    body_type = "html" if raw_type == "html" else "text"
+    content_b64 = attachment.get("contentBytes")
+    if not isinstance(content_b64, str) or not content_b64:
+        raise WorkflowError(404, "attachment_not_found", "Attachment content is unavailable.")
+    try:
+        raw_bytes = base64.b64decode(content_b64)
+    except (ValueError, binascii.Error) as error:
+        raise WorkflowError(502, "invalid_attachment", "Attachment encoding is invalid.") from error
+
+    filename = str(attachment.get("name") or "attachment").replace('"', "_")
+    media_type = str(attachment.get("contentType") or "application/octet-stream")
+    return Response(
+        content=raw_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/v1/deliveries/{delivery_id}/reply")
+def reply_to_delivery(
+    delivery_id: str,
+    body: DeliveryReplyRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = session.scalar(
+        select(Delivery)
+        .options(joinedload(Delivery.mailbox))
+        .where(Delivery.id == delivery_id)
+    )
+    if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in scope.view_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+    if delivery.mailbox_id not in scope.acknowledge_ids:
+        raise WorkflowError(403, "forbidden", "You do not have permission to reply from this mailbox.")
+
+    to_list = [addr.strip() for addr in body.to if addr.strip()]
+    cc_list = [addr.strip() for addr in body.cc if addr.strip()]
+    bcc_list = [addr.strip() for addr in body.bcc if addr.strip()]
+    if not to_list:
+        raise WorkflowError(422, "recipient_required", "At least one recipient in 'To' is required.")
+
+    settings = _graph_settings_from_worker()
+    try:
+        send_result = GraphClient(settings).send_reply_or_forward(
+            delivery.mailbox.email,
+            delivery.provider_message_id,
+            mode=body.mode,
+            to_addresses=to_list,
+            cc_addresses=cc_list,
+            bcc_addresses=bcc_list,
+            subject=body.subject.strip(),
+            body_text=body.body,
+            attachments=[att.model_dump() for att in body.attachments],
+        )
+    except GraphSyncError as error:
+        raise WorkflowError(502, "graph_send_failed", str(error)) from error
+
+    actor = audit_actor(user)
+    event_type = "email_forwarded" if body.mode == "forward" else "email_replied"
+    session.add(AuditEvent(
+        id=str(uuid4()),
+        delivery_id=delivery.id,
+        event_type=event_type,
+        actor_id=user.get("oid") or actor,
+        actor=actor,
+        old_state=delivery.status,
+        new_state=delivery.status,
+        event_data={
+            "mode": body.mode,
+            "to": to_list,
+            "cc": cc_list,
+            "bcc": bcc_list,
+            "subject": body.subject.strip(),
+            "attachmentCount": len(body.attachments),
+            "messageId": send_result.get("internetMessageId") or delivery.provider_message_id,
+        },
+    ))
+    acknowledged = False
+    if body.acknowledgeAfterSend and delivery.status == "pending":
+        acknowledge_delivery(
+            session,
+            delivery.id,
+            expected_version=delivery.version,
+            actor=actor,
+            actor_id=user.get("oid") or actor,
+        )
+        acknowledged = True
+    else:
+        session.commit()
+
     return {
-        "id": delivery.id,
-        "mailboxName": delivery.mailbox.name,
-        "mailboxEmail": delivery.mailbox.email,
-        "subject": payload.get("subject") or delivery.subject,
-        "senderName": delivery.sender_name,
-        "senderAddress": delivery.sender_address,
-        "toRecipients": _format_recipients(payload.get("toRecipients")),
-        "ccRecipients": _format_recipients(payload.get("ccRecipients")),
-        "receivedAt": _iso(delivery.received_at),
-        "bodyType": body_type,
-        "bodyContent": body_obj.get("content") or "",
-        "bodyPreview": payload.get("bodyPreview") or "",
-        "hasAttachments": bool(payload.get("hasAttachments", False)),
-        "outlookUrl": delivery.outlook_url,
+        "sent": True,
+        "mode": body.mode,
+        "acknowledged": acknowledged,
+        "messageId": send_result.get("internetMessageId"),
+        "conversationId": send_result.get("conversationId"),
     }
+
+
+@app.post("/api/v1/deliveries/{delivery_id}/ticket")
+def create_delivery_ticket(
+    delivery_id: str,
+    body: DeliveryTicketRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = session.scalar(
+        select(Delivery)
+        .options(joinedload(Delivery.mailbox))
+        .where(Delivery.id == delivery_id)
+    )
+    if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in scope.view_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+
+    now = utc_now()
+    ticket_id = f"TKT-{now.strftime('%Y%m%d')}-{str(uuid4())[:6].upper()}"
+    actor = audit_actor(user)
+    session.add(AuditEvent(
+        id=str(uuid4()),
+        delivery_id=delivery.id,
+        event_type="ticket_created",
+        actor_id=user.get("oid") or actor,
+        actor=actor,
+        old_state=delivery.status,
+        new_state=delivery.status,
+        event_data={
+            "ticketId": ticket_id,
+            "title": body.title.strip(),
+            "priority": body.priority,
+            "category": body.category.strip() or "Support",
+            "notes": body.notes.strip(),
+            "mailbox": delivery.mailbox.email,
+            "sender": delivery.sender_address,
+            "messageId": delivery.provider_message_id,
+        },
+    ))
+    session.commit()
+    return {
+        "ticketId": ticket_id,
+        "deliveryId": delivery.id,
+        "title": body.title.strip(),
+        "priority": body.priority,
+        "category": body.category.strip() or "Support",
+        "status": "open",
+        "createdAt": _iso(now),
+    }
+
+
+@app.delete("/api/v1/deliveries/{delivery_id}")
+def delete_delivery(
+    delivery_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    permanent: Annotated[bool, Query()] = False,
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = session.get(Delivery, delivery_id)
+    if delivery is None or delivery.mailbox_id not in scope.view_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+    if permanent:
+        _require_permanent_delete_access(session, user)
+        session.execute(delete(AlertSchedule).where(AlertSchedule.delivery_id == delivery_id))
+        session.execute(delete(AuditEvent).where(AuditEvent.delivery_id == delivery_id))
+        session.delete(delivery)
+        session.commit()
+        return {"id": delivery_id, "deleted": True, "permanent": True}
+
+    now = utc_now()
+    delivery.deleted_at = now
+    delivery.deleted_by = audit_actor(user)
+    schedules = session.scalars(
+        select(AlertSchedule).where(
+            AlertSchedule.delivery_id == delivery_id,
+            AlertSchedule.status.in_(("pending", "retrying")),
+        )
+    ).all()
+    for schedule in schedules:
+        schedule.status = "cancelled"
+        schedule.updated_at = now
+    session.commit()
+    return {"id": delivery_id, "deleted": True, "permanent": False}
 
 
 @app.post("/api/v1/deliveries/{delivery_id}/ack")
@@ -2286,6 +2653,156 @@ def acknowledge(
     )
     mailbox = session.get(Mailbox, delivery.mailbox_id)
     return _delivery_data(delivery, mailbox, utc_now())
+
+
+@app.post("/api/v1/deliveries/{delivery_id}/claim")
+def claim_delivery(
+    delivery_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    delivery = _require_delivery_grant(
+        session,
+        delivery_id,
+        scope.view_ids,
+        scope.acknowledge_ids,
+    )
+    if delivery.status != "pending":
+        raise WorkflowError(409, "not_pending", "Only pending emails can be claimed.")
+    if delivery.claimed_by_id and delivery.claimed_by_id != user["oid"]:
+        raise WorkflowError(
+            409,
+            "delivery_locked",
+            f"This email is already claimed by {delivery.claimed_by_name or 'another operator'}.",
+        )
+    if delivery.claimed_by_id != user["oid"]:
+        actor = audit_actor(user)
+        delivery.claimed_by_id = user["oid"]
+        delivery.claimed_by_name = actor
+        delivery.claimed_at = utc_now()
+        session.add(AuditEvent(
+            id=str(uuid4()),
+            delivery_id=delivery.id,
+            event_type="email_claimed",
+            actor_id=user["oid"],
+            actor=actor,
+            old_state=delivery.status,
+            new_state=delivery.status,
+            event_data={"claimedBy": actor, "source": "manual_claim"},
+        ))
+        session.commit()
+    mailbox = session.get(Mailbox, delivery.mailbox_id)
+    return _delivery_data(delivery, mailbox, utc_now())
+
+
+@app.post("/api/v1/deliveries/{delivery_id}/release")
+def release_delivery(
+    delivery_id: str,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    app_access = resolve_application_access(session, user)
+    delivery = session.get(Delivery, delivery_id)
+    if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in scope.view_ids:
+        raise WorkflowError(404, "delivery_not_found", "Delivery not found.")
+    is_owner = delivery.claimed_by_id == user["oid"]
+    is_admin_override = (
+        app_access.is_super_administrator
+        or delivery.mailbox_id in scope.reopen_ids
+        or delivery.mailbox_id in scope.configure_ids
+    )
+    if delivery.claimed_by_id and not is_owner and not is_admin_override:
+        raise WorkflowError(
+            403,
+            "forbidden",
+            f"Only {delivery.claimed_by_name or 'the lock owner'} or a supervisor/admin can release this lock.",
+        )
+    if delivery.claimed_by_id is not None:
+        previous_owner = delivery.claimed_by_name
+        actor = audit_actor(user)
+        delivery.claimed_by_id = None
+        delivery.claimed_by_name = None
+        delivery.claimed_at = None
+        session.add(AuditEvent(
+            id=str(uuid4()),
+            delivery_id=delivery.id,
+            event_type="email_released",
+            actor_id=user["oid"],
+            actor=actor,
+            old_state=delivery.status,
+            new_state=delivery.status,
+            event_data={"releasedFrom": previous_owner, "releasedBy": actor},
+        ))
+        session.commit()
+    mailbox = session.get(Mailbox, delivery.mailbox_id)
+    return _delivery_data(delivery, mailbox, utc_now())
+
+
+@app.post("/api/v1/deliveries/bulk-acknowledge")
+def bulk_acknowledge_deliveries(
+    body: BulkDeliveryActionRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    actor = audit_actor(user)
+    acknowledged_ids: list[str] = []
+    for delivery_id in dict.fromkeys(body.deliveryIds):
+        delivery = session.get(Delivery, delivery_id)
+        if (
+            delivery is None
+            or delivery.deleted_at is not None
+            or delivery.mailbox_id not in scope.acknowledge_ids
+            or delivery.status != "pending"
+        ):
+            continue
+        acknowledge_delivery(
+            session,
+            delivery.id,
+            expected_version=delivery.version,
+            actor=actor,
+            actor_id=user["oid"],
+        )
+        acknowledged_ids.append(delivery_id)
+    return {
+        "acknowledgedIds": acknowledged_ids,
+        "count": len(acknowledged_ids),
+    }
+
+
+@app.post("/api/v1/deliveries/bulk-delete")
+def bulk_delete_deliveries(
+    body: BulkDeliveryActionRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    actor = audit_actor(user)
+    now = utc_now()
+    deleted_ids: list[str] = []
+    for delivery_id in dict.fromkeys(body.deliveryIds):
+        delivery = session.get(Delivery, delivery_id)
+        if delivery is None or delivery.deleted_at is not None or delivery.mailbox_id not in scope.view_ids:
+            continue
+        delivery.deleted_at = now
+        delivery.deleted_by = actor
+        schedules = session.scalars(
+            select(AlertSchedule).where(
+                AlertSchedule.delivery_id == delivery.id,
+                AlertSchedule.status.in_(("pending", "retrying")),
+            )
+        ).all()
+        for schedule in schedules:
+            schedule.status = "cancelled"
+            schedule.updated_at = now
+        deleted_ids.append(delivery_id)
+    session.commit()
+    return {
+        "deletedIds": deleted_ids,
+        "count": len(deleted_ids),
+    }
 
 
 @app.post("/api/v1/deliveries/{delivery_id}/reopen")
@@ -2355,7 +2872,17 @@ def history(
             "deliveryId": event.delivery_id,
             "mailboxId": event.delivery.mailbox_id,
             "mailboxName": event.delivery.mailbox.name,
+            "mailboxEmail": event.delivery.mailbox.email,
             "subject": event.delivery.subject,
+            "senderName": event.delivery.sender_name,
+            "senderAddress": event.delivery.sender_address,
+            "toRecipients": event.delivery.to_recipients or "",
+            "ccRecipients": event.delivery.cc_recipients or "",
+            "receivedAt": _iso(event.delivery.received_at),
+            "status": event.delivery.status,
+            "folderName": event.delivery.folder_name or "Inbox",
+            "providerMessageId": event.delivery.provider_message_id,
+            "deletedAt": _iso(event.delivery.deleted_at) if event.delivery.deleted_at else None,
             "actor": event.actor,
             "eventType": event.event_type,
             "oldState": event.old_state,

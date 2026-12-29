@@ -19,7 +19,18 @@ import ForgotPasswordScreen from './components/ForgotPasswordScreen.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import MailboxConnectorView from './components/MailboxConnectorView.jsx'
 import AccountSettingsView from './components/AccountSettingsView.jsx'
-import { acknowledgeDelivery, ApiError, getAlerts, getDashboard, getDeliveries, getHistory, reopenDelivery } from './api/mailMonitor.js'
+import {
+  acknowledgeDelivery,
+  ApiError,
+  bulkAcknowledgeDeliveries,
+  bulkDeleteDeliveries,
+  deleteDelivery,
+  getAlerts,
+  getDashboard,
+  getDeliveries,
+  getHistory,
+  reopenDelivery,
+} from './api/mailMonitor.js'
 import { DEFAULT_TIMEZONE, formatAppDate, formatAppTime, setActiveTimezone } from './utils/emailTime.js'
 import { apiTokenRequest, entraReady, loginRequest } from './auth/entra.js'
 import {
@@ -31,23 +42,6 @@ import {
   signInDirect,
   signOutDirect,
 } from './auth/direct.js'
-
-const ALLOWED_OUTLOOK_HOSTS = new Set([
-  'outlook.office.com',
-  'outlook.office365.com',
-  'outlook.live.com',
-  'outlook.cloud.microsoft',
-])
-
-const isSafeOutlookUrl = (rawUrl) => {
-  if (!rawUrl) return false
-  try {
-    const parsed = new URL(rawUrl)
-    return parsed.protocol === 'https:' && ALLOWED_OUTLOOK_HOSTS.has(parsed.hostname.toLowerCase())
-  } catch {
-    return false
-  }
-}
 
 const initialClientTime = Date.now()
 const timestamp = (value) => formatAppTime(value, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -227,12 +221,36 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
     setToast(refreshed ? 'Dashboard refreshed' : 'Refresh failed; showing the last server snapshot.')
   }
 
-  const openOutlook = (email) => {
-    if (isSafeOutlookUrl(email.outlookUrl)) {
-      window.open(email.outlookUrl, '_blank', 'noopener,noreferrer')
-      return
+  const removeDelivery = async (email) => {
+    if (!window.confirm(`Delete "${email.subject || '(no subject)'}" from the monitor view?`)) return
+    try {
+      await deleteDelivery(email.id)
+      setToast('Email deleted from monitor view.')
+      await loadSnapshot({ quiet: true })
+    } catch (requestError) {
+      setToast(requestError instanceof Error ? requestError.message : 'Unable to delete email.')
     }
-    setPreviewEmail(email)
+  }
+
+  const handleBulkAcknowledge = async (deliveryIds) => {
+    try {
+      const res = await bulkAcknowledgeDeliveries(deliveryIds)
+      setToast(`${res.count} email${res.count === 1 ? '' : 's'} acknowledged.`)
+      await loadSnapshot({ quiet: true })
+    } catch (requestError) {
+      setToast(requestError instanceof Error ? requestError.message : 'Group acknowledge failed.')
+    }
+  }
+
+  const handleBulkDelete = async (deliveryIds) => {
+    if (!window.confirm(`Delete ${deliveryIds.length} selected email(s) from the monitor view?`)) return
+    try {
+      const res = await bulkDeleteDeliveries(deliveryIds)
+      setToast(`${res.count} email${res.count === 1 ? '' : 's'} deleted.`)
+      await loadSnapshot({ quiet: true })
+    } catch (requestError) {
+      setToast(requestError instanceof Error ? requestError.message : 'Group delete failed.')
+    }
   }
 
   const handleSelectKpi = (kpiKey) => {
@@ -280,7 +298,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
       <main className="main-content">
         <div className="main-inner">
           {error && <div className="api-error" role="alert"><b>Monitor API unavailable or stale</b><span>{error}</span><button onClick={refresh}>Retry</button></div>}
-          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'reports' ? <ReportsView mailboxes={dashboard.mailboxes} history={history} alerts={alerts} stats={stats} reportTimezone={dashboard.reportTimezone} /> : activeView === 'breaches' ? <SlaBreachesView mailboxes={dashboard.mailboxes} emails={emails} history={history} now={now} onAcknowledge={acknowledge} onOpen={openOutlook} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} /> : activeView === 'alerts' ? <AlertsView alerts={alerts} mailboxes={dashboard.mailboxes} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} initialSection={connectorSection} /> : dashboard.permissions?.aggregateOnly ? <>
+          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} onReadEmail={(item) => setReaderEmail({ ...item, readOnly: true })} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'reports' ? <ReportsView mailboxes={dashboard.mailboxes} history={history} alerts={alerts} stats={stats} reportTimezone={dashboard.reportTimezone} /> : activeView === 'breaches' ? <SlaBreachesView mailboxes={dashboard.mailboxes} emails={emails} history={history} now={now} onAcknowledge={acknowledge} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} /> : activeView === 'alerts' ? <AlertsView alerts={alerts} mailboxes={dashboard.mailboxes} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} initialSection={connectorSection} /> : dashboard.permissions?.aggregateOnly ? <>
             <div className="page-intro"><div><span className="eyebrow">MANAGEMENT VIEW</span><h1>Mailbox overview</h1><p>Aggregate status only. Message details and actions are not available to this account.</p></div></div><KpiStrip stats={stats} onSelectKpi={handleSelectKpi} />
           </> : !dashboard.permissions?.canViewMail ? <>
             <div className="page-intro">
@@ -313,7 +331,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
             </div>
             {activeView !== 'mailboxes' && <KpiStrip stats={stats} onSelectKpi={handleSelectKpi} />}
             {activeView === 'mailboxes' ? (
-              <MailboxView key={`${mailboxFilter}-${drilldownMailboxId}`} mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onConnect={dashboard.permissions?.canViewConnector ? () => setActiveView('connector') : undefined} onAcknowledge={acknowledge} onOpen={openOutlook} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} filterMode={mailboxFilter} drilldownMailboxId={drilldownMailboxId} onFilterChange={(mode, mbId = '') => { setMailboxFilter(mode); setDrilldownMailboxId(mbId) }} />
+              <MailboxView key={`${mailboxFilter}-${drilldownMailboxId}`} mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onConnect={dashboard.permissions?.canViewConnector ? () => setActiveView('connector') : undefined} onAcknowledge={acknowledge} onReadEmail={setReaderEmail} onDeleteEmail={removeDelivery} onBulkAcknowledge={handleBulkAcknowledge} onBulkDelete={handleBulkDelete} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} filterMode={mailboxFilter} drilldownMailboxId={drilldownMailboxId} onFilterChange={(mode, mbId = '') => { setMailboxFilter(mode); setDrilldownMailboxId(mbId) }} />
             ) : (
               <DashboardView mailboxes={dashboard.mailboxes} emails={emails} detailEmails={detailEmails} now={now} selectedId={selectedId} onSelect={setSelectedId} onDrillDown={handleDrillDown} />
             )}
@@ -331,7 +349,14 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
         await acknowledge(item)
         setReaderEmail(null)
       }}
-      onOpenOutlook={openOutlook}
+      onReplySent={async (result) => {
+        showToast(result.acknowledged ? 'Reply sent and email acknowledged.' : 'Email sent successfully.')
+        await refresh()
+        if (result.acknowledged) setReaderEmail(null)
+      }}
+      onTicketCreated={(ticket) => {
+        showToast(`Ticket ${ticket.ticketId} created.`)
+      }}
       onClose={() => setReaderEmail(null)}
     />
     <OutlookFallback email={previewEmail} onClose={() => setPreviewEmail(null)} />

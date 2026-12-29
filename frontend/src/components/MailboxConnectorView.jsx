@@ -9,6 +9,7 @@ import {
   Pencil,
   Play,
   PlugZap,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Timer,
@@ -26,6 +27,7 @@ import {
   getConnectorStatus,
   getRbacCatalog,
   restoreConnectorMailbox,
+  syncConnectorMailbox,
   testConnector,
   updateConnectorMailbox,
 } from '../api/mailMonitor.js'
@@ -44,7 +46,7 @@ const initialMailbox = {
   folderId: 'inbox',
   folderName: 'Inbox',
   initialSyncFrom: '',
-  acknowledgementMinutes: 5,
+  acknowledgementMinutes: 20,
   supervisorAlertMinutes: 10,
   repeatMinutes: 5,
   includeSubfolders: true,
@@ -348,6 +350,19 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
     }
   }
 
+  const syncNow = async (item) => {
+    setBusy(true)
+    setError('')
+    try {
+      await syncConnectorMailbox(item.id)
+      await load()
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to sync mailbox.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const configured = status?.credentials.configured
   const testKey = `${mailbox.email.trim().toLowerCase()}|${mailbox.folderId.trim()}`
   const testMatches = testResult?.testKey === testKey
@@ -509,6 +524,7 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
                         </>
                       ) : (
                         <>
+                          <button type="button" className="connector-btn" disabled={busy} onClick={() => syncNow(item)} title="Sync & reconcile subfolders now"><RefreshCw size={13} /> Sync</button>
                           <button type="button" className="connector-btn" disabled={busy} onClick={() => startEdit(item)}><Pencil size={13} /> Edit</button>
                           <button type="button" className="connector-btn" disabled={busy} onClick={() => toggleMailboxEnabled(item)}>
                             {item.enabled ? <><Pause size={13} /> Pause</> : <><Play size={13} /> Enable</>}

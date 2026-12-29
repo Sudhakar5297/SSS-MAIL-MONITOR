@@ -3,11 +3,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  ExternalLink,
+  MailOpen,
   Search,
+  Trash2,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { formatAppDateTime, isLate, waitText } from '../utils/emailTime.js'
+import { formatAppDateTime, isLate, isPendingWindow, waitText } from '../utils/emailTime.js'
 
 function isWithinDateFilter(isoTimestamp, datePreset, dateFrom, dateTo, timeFrom, timeTo, now) {
   const ts = Date.parse(isoTimestamp)
@@ -58,8 +59,10 @@ export default function MailboxView({
   onSelect,
   onConnect,
   onAcknowledge,
-  onOpen,
   onReadEmail,
+  onDeleteEmail,
+  onBulkAcknowledge,
+  onBulkDelete,
   acknowledgingIds = [],
   permissions = {},
   filterMode = 'all',
@@ -81,6 +84,31 @@ export default function MailboxView({
   const [dateTo, setDateTo] = useState('')
   const [timeFrom, setTimeFrom] = useState('')
   const [timeTo, setTimeTo] = useState('')
+  const [sortOrder, setSortOrder] = useState('desc')
+  const [selectedRowIds, setSelectedRowIds] = useState(() => new Set())
+
+  const toggleRowSelection = (id) => {
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleGroupSelection = (groupEmails) => {
+    const selectableIds = groupEmails.map((e) => e.id)
+    if (selectableIds.length === 0) return
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev)
+      const allSelected = selectableIds.every((id) => next.has(id))
+      if (allSelected) selectableIds.forEach((id) => next.delete(id))
+      else selectableIds.forEach((id) => next.add(id))
+      return next
+    })
+  }
+
+  const clearSelection = () => setSelectedRowIds(new Set())
   const [expandedIds, setExpandedIds] = useState(() => (
     drilldownMailboxId ? new Set([drilldownMailboxId]) : new Set()
   ))
@@ -102,6 +130,7 @@ export default function MailboxView({
     setDateTo('')
     setTimeFrom('')
     setTimeTo('')
+    setSortOrder('desc')
     onFilterChange?.('all', '')
   }
 
@@ -112,7 +141,8 @@ export default function MailboxView({
     statusTab !== 'all' ||
     datePreset !== 'all' ||
     timeFrom ||
-    timeTo,
+    timeTo ||
+    sortOrder !== 'desc',
   )
 
   const groupedData = useMemo(() => {
@@ -131,21 +161,28 @@ export default function MailboxView({
           .filter((email) => isWithinDateFilter(email.receivedAt, datePreset, dateFrom, dateTo, timeFrom, timeTo, now))
           .filter((email) => {
             if (!query) return true
-            return `${mailbox.name} ${mailbox.email} ${email.subject} ${email.senderName} ${email.senderAddress}`
+            return `${mailbox.name} ${mailbox.email} ${email.folderName ?? ''} ${email.subject} ${email.senderName} ${email.senderAddress}`
               .toLowerCase()
               .includes(query)
           })
-          .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt))
+          .sort((a, b) => (
+            sortOrder === 'asc'
+              ? Date.parse(a.receivedAt) - Date.parse(b.receivedAt)
+              : Date.parse(b.receivedAt) - Date.parse(a.receivedAt)
+          ))
 
         const visibleEmails = mailboxEmails.filter((email) => {
-          const late = isLate(email, mailbox, now)
-          if (statusTab === 'pending') return email.status === 'pending'
-          if (statusTab === 'overdue') return email.status === 'pending' && late
+          if (statusTab === 'pending') return isPendingWindow(email, mailbox, now)
+          if (statusTab === 'overdue') return email.status === 'pending' && isLate(email, mailbox, now)
           return true
         })
 
-        const pendingCount = mailboxEmails.filter((email) => email.status === 'pending').length || (datePreset === 'all' && !query && !timeFrom && !timeTo ? mailbox.pendingCount : 0)
-        const overdueCount = mailboxEmails.filter((email) => email.status === 'pending' && isLate(email, mailbox, now)).length || (datePreset === 'all' && !query && !timeFrom && !timeTo ? mailbox.overdueCount : 0)
+        const pendingCount = datePreset === 'all' && !query && !timeFrom && !timeTo
+          ? (mailbox.pendingCount ?? 0)
+          : mailboxEmails.filter((email) => isPendingWindow(email, mailbox, now)).length
+        const overdueCount = datePreset === 'all' && !query && !timeFrom && !timeTo
+          ? (mailbox.overdueCount ?? 0)
+          : mailboxEmails.filter((email) => email.status === 'pending' && isLate(email, mailbox, now)).length
 
         return {
           mailbox,
@@ -161,7 +198,7 @@ export default function MailboxView({
         if (query && group.emails.length === 0 && !`${group.mailbox.name} ${group.mailbox.email}`.toLowerCase().includes(query)) return false
         return true
       })
-  }, [mailboxes, allEmails, mailboxFilter, connectionFilter, statusTab, datePreset, dateFrom, dateTo, timeFrom, timeTo, search, now])
+  }, [mailboxes, allEmails, mailboxFilter, connectionFilter, statusTab, datePreset, dateFrom, dateTo, timeFrom, timeTo, search, sortOrder, now])
 
   const tabCounts = useMemo(() => {
     const baseMailboxes = mailboxes.filter((m) => (
@@ -169,7 +206,7 @@ export default function MailboxView({
       (connectionFilter === 'connected' ? m.healthStatus === 'healthy' : connectionFilter === 'not_connected' ? m.healthStatus !== 'healthy' : true)
     ))
     return {
-      all: baseMailboxes.reduce((sum, m) => sum + (m.pendingCount ?? 0), 0),
+      all: baseMailboxes.reduce((sum, m) => sum + (m.pendingCount ?? 0) + (m.overdueCount ?? 0), 0),
       pending: baseMailboxes.reduce((sum, m) => sum + (m.pendingCount ?? 0), 0),
       overdue: baseMailboxes.reduce((sum, m) => sum + (m.overdueCount ?? 0), 0),
     }
@@ -202,6 +239,25 @@ export default function MailboxView({
 
   return (
     <section className="mv-page">
+      <div className="mv-summary-strip">
+        <div className="mv-summary-pill">
+          <span>Visible Mailboxes</span>
+          <b>{groupedData.length}</b>
+        </div>
+        <div className="mv-summary-pill">
+          <span>Total Shown</span>
+          <b>{totalVisibleEmails}</b>
+        </div>
+        <div className="mv-summary-pill warn">
+          <span>Pending (10–20m)</span>
+          <b>{tabCounts.pending}</b>
+        </div>
+        <div className="mv-summary-pill danger">
+          <span>Overdue (20m+)</span>
+          <b>{tabCounts.overdue}</b>
+        </div>
+      </div>
+
       <section className="panel mv-filter-card">
         {filterMode !== 'all' && KPI_LABELS[filterMode] && (
           <div className="mv-active-kpi-banner">
@@ -219,7 +275,7 @@ export default function MailboxView({
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search by mailbox, subject, sender..."
+                placeholder="Search by mailbox, folder, subject, sender..."
               />
             </div>
           </label>
@@ -238,8 +294,8 @@ export default function MailboxView({
             <span>STATUS</span>
             <select value={statusTab} onChange={(event) => setStatusTab(event.target.value)}>
               <option value="all">All Statuses</option>
-              <option value="pending">Pending</option>
-              <option value="overdue">Overdue</option>
+              <option value="pending">Pending (10–20m)</option>
+              <option value="overdue">Overdue (20m+)</option>
             </select>
           </label>
 
@@ -273,11 +329,13 @@ export default function MailboxView({
             <input type="time" value={timeTo} onChange={(event) => setTimeTo(event.target.value)} aria-label="To time" />
           </label>
 
-          <div className="mv-filter-clear">
-            <button type="button" className="rbac-pill-btn" disabled={!hasActiveFilters} onClick={clearFilters}>
-              Clear Filters
-            </button>
-          </div>
+          <label className="mv-filter-field">
+            <span>SORT ARRIVAL</span>
+            <select value={sortOrder} onChange={(event) => setSortOrder(event.target.value)} aria-label="Sort by arrival time">
+              <option value="desc">Newest first</option>
+              <option value="asc">Oldest first</option>
+            </select>
+          </label>
         </div>
 
         {datePreset === 'custom' && (
@@ -302,12 +360,66 @@ export default function MailboxView({
 
           <div className="mv-expand-controls">
             <span><b>{totalVisibleEmails}</b> emails in <b>{groupedData.length}</b> mailboxes</span>
+            <button
+              type="button"
+              onClick={() => setSelectedRowIds(new Set(groupedData.flatMap((g) => g.emails.map((e) => e.id))))}
+              disabled={totalVisibleEmails === 0}
+            >
+              Select all
+            </button>
+            <em>|</em>
             <button type="button" onClick={expandAll}>Expand all</button>
             <em>|</em>
             <button type="button" onClick={collapseAll}>Collapse all</button>
+            {hasActiveFilters && (
+              <>
+                <em>|</em>
+                <button type="button" onClick={clearFilters}>Clear filters</button>
+              </>
+            )}
           </div>
         </div>
       </section>
+
+      {selectedRowIds.size > 0 && (
+        <div className="panel mv-bulk-bar" role="region" aria-label="Group actions">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className="mv-bulk-badge">{selectedRowIds.size}</span>
+            <span className="mv-bulk-count"><b>{selectedRowIds.size}</b> email{selectedRowIds.size === 1 ? '' : 's'} selected for group action</span>
+          </div>
+          <div className="row-action-btns">
+            {onBulkAcknowledge && (
+              <button
+                type="button"
+                className="ack-button"
+                style={{ height: 32, padding: '0 14px', fontSize: 12.5 }}
+                onClick={async () => {
+                  await onBulkAcknowledge([...selectedRowIds])
+                  clearSelection()
+                }}
+              >
+                <Check size={14} /> Group Acknowledge
+              </button>
+            )}
+            {onBulkDelete && (
+              <button
+                type="button"
+                className="connector-btn danger"
+                style={{ height: 32, padding: '0 14px', fontSize: 12.5 }}
+                onClick={async () => {
+                  await onBulkDelete([...selectedRowIds])
+                  clearSelection()
+                }}
+              >
+                <Trash2 size={14} /> Group Delete
+              </button>
+            )}
+            <button type="button" className="rbac-pill-btn" onClick={clearSelection}>
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="mv-group-list">
         {groupedData.map(({ mailbox, emails: groupEmails, pendingCount, overdueCount, isConnected }) => {
@@ -351,7 +463,19 @@ export default function MailboxView({
                       <table className="attention-table" style={{ width: '100%' }}>
                         <thead>
                           <tr>
+                            <th style={{ width: 34 }}>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select all in ${mailbox.name}`}
+                                checked={
+                                  groupEmails.length > 0
+                                  && groupEmails.every((e) => selectedRowIds.has(e.id))
+                                }
+                                onChange={() => toggleGroupSelection(groupEmails)}
+                              />
+                            </th>
                             <th>Subject</th>
+                            <th>Subfolder</th>
                             <th>From</th>
                             <th>Received</th>
                             <th>Waiting</th>
@@ -362,13 +486,30 @@ export default function MailboxView({
                         <tbody>
                           {groupEmails.map((email) => {
                             const late = isLate(email, mailbox, now)
+                            const inPending = isPendingWindow(email, mailbox, now)
                             const acking = acknowledgingIds.includes(email.id)
+                            const isRowSelected = selectedRowIds.has(email.id)
                             return (
-                              <tr key={email.id}>
+                              <tr key={email.id} className={isRowSelected ? 'mv-row-selected' : ''}>
                                 <td>
-                                  <button type="button" className="subject-link-btn table-subject" onClick={() => onReadEmail?.(email)}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Select ${email.subject || 'email'}`}
+                                    checked={isRowSelected}
+                                    onChange={() => toggleRowSelection(email.id)}
+                                  />
+                                </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className="subject-link-btn table-subject"
+                                    onClick={() => onReadEmail?.(email)}
+                                  >
                                     {email.subject || '(no subject)'}
                                   </button>
+                                </td>
+                                <td>
+                                  <span className="mv-badge neutral">{email.folderName || 'Inbox'}</span>
                                 </td>
                                 <td>
                                   <div>{email.senderName}</div>
@@ -379,8 +520,10 @@ export default function MailboxView({
                                 <td>
                                   {late ? (
                                     <span className="mv-sla-pill overdue"><AlertTriangle size={12} /> Overdue</span>
+                                  ) : inPending ? (
+                                    <span className="mv-badge pending">Pending</span>
                                   ) : (
-                                    <span className="mv-sla-pill ok">Within SLA</span>
+                                    <span className="mv-sla-pill ok">Within 10m</span>
                                   )}
                                 </td>
                                 <td>
@@ -396,8 +539,22 @@ export default function MailboxView({
                                         <Check size={13} /> {acking ? 'Saving…' : 'Acknowledge'}
                                       </button>
                                     )}
-                                    <button type="button" className="export-button" style={{ height: 28, padding: '0 10px', fontSize: 12 }} onClick={() => onOpen(email)}>
-                                      <ExternalLink size={12} /> Open
+                                    <button
+                                      type="button"
+                                      className="export-button"
+                                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                                      onClick={() => onReadEmail?.(email)}
+                                    >
+                                      <MailOpen size={12} /> Open
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="connector-btn danger"
+                                      style={{ height: 28, padding: '0 9px', fontSize: 12 }}
+                                      onClick={() => onDeleteEmail?.(email)}
+                                      title="Delete email from monitor"
+                                    >
+                                      <Trash2 size={12} /> Delete
                                     </button>
                                   </div>
                                 </td>

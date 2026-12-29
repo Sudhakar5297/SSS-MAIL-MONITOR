@@ -10,7 +10,7 @@ from sqlalchemy.pool import StaticPool
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/sysnet_mail_monitor")
 
 from backend.app.database import Base
-from backend.app.graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, sync_folder
+from backend.app.graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, reconcile_mailbox_deliveries, sync_folder
 from backend.app.models import AlertSchedule, AuditEvent, Delivery, GraphSyncCursor, Mailbox, OutboxEvent
 
 
@@ -198,7 +198,7 @@ class GraphSyncTests(unittest.TestCase):
         ))
 
         query = parse_qs(urlsplit(request_urls[0]).query)
-        self.assertEqual(query["$select"], ["id,subject,from,receivedDateTime,isRead,webLink"])
+        self.assertEqual(query["$select"], ["id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,webLink"])
         self.assertEqual(query["$filter"], ["receivedDateTime ge 2026-12-01T00:00:00Z"])
         self.assertNotIn("body", query["$select"][0])
         self.assertEqual(requests[0].get_header("Prefer"), 'IdType="ImmutableId", odata.maxpagesize=100')
@@ -315,6 +315,163 @@ class GraphSyncTests(unittest.TestCase):
         created_again = discover_subfolder_cursors(self.session, client, self.cursor)
         self.assertEqual(len(created_again), 0)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(GraphSyncCursor)), 3)
+
+    def test_removed_message_is_soft_deleted_and_folder_name_saved(self):
+        initial = FakeGraphClient([(
+            [self.message()],
+            None,
+            "https://graph.microsoft.com/v1.0/delta?token=first",
+        )])
+        sync_folder(self.session, initial, self.cursor, now=self.now)
+        delivery = self.session.scalar(select(Delivery))
+        self.assertEqual(delivery.folder_name, "Inbox")
+        self.assertIsNone(delivery.deleted_at)
+
+        removed = FakeGraphClient([(
+            [{"id": "graph-message-1", "@removed": {"reason": "deleted"}}],
+            None,
+            "https://graph.microsoft.com/v1.0/delta?token=second",
+        )])
+        sync_folder(self.session, removed, self.cursor, now=self.now + timedelta(minutes=2))
+        self.session.refresh(delivery)
+        self.assertIsNotNone(delivery.deleted_at)
+        self.assertEqual(delivery.deleted_by, "mailbox_sync_removed")
+
+    def test_reconcile_updates_folder_name_and_soft_deletes_missing_emails(self):
+        d1 = Delivery(
+            id="del-keep",
+            mailbox_id=self.mailbox.id,
+            provider_message_id="msg-keep",
+            subject="Moved to Urgent",
+            sender_name="Alex",
+            sender_address="alex@example.com",
+            received_at=self.received_at,
+            due_at=self.received_at + timedelta(minutes=20),
+            status="pending",
+            folder_name="Inbox",
+        )
+        d2 = Delivery(
+            id="del-gone",
+            mailbox_id=self.mailbox.id,
+            provider_message_id="msg-gone",
+            subject="Deleted in Outlook",
+            sender_name="Alex",
+            sender_address="alex@example.com",
+            received_at=self.received_at,
+            due_at=self.received_at + timedelta(minutes=20),
+            status="pending",
+            folder_name="Inbox",
+        )
+        sub_cursor = GraphSyncCursor(
+            id="cursor-sub",
+            mailbox=self.mailbox,
+            folder_id="sub-urgent",
+            folder_name="Urgent",
+            initial_sync_from=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            enabled=True,
+        )
+        self.session.add_all([d1, d2, sub_cursor])
+        self.session.commit()
+
+        class ReconcileClient(FakeGraphClient):
+            def list_folder_message_ids(self, _email, folder_id, _since=None):
+                if folder_id == "sub-urgent":
+                    return {"msg-keep"}
+                return set()
+
+        result = reconcile_mailbox_deliveries(self.session, ReconcileClient([]), self.mailbox.id, now=self.now)
+        self.assertEqual(result, {"updatedFolders": 1, "softDeleted": 1})
+        self.session.refresh(d1)
+        self.session.refresh(d2)
+        self.assertEqual(d1.folder_name, "Urgent")
+        self.assertIsNone(d1.deleted_at)
+        self.assertIsNotNone(d2.deleted_at)
+        self.assertEqual(d2.deleted_by, "mailbox_sync_reconciled")
+
+    def test_read_json_surfaces_graph_http_400_error_detail(self):
+        import io
+        from urllib.error import HTTPError
+        from urllib.request import Request
+        from unittest.mock import patch
+
+        client = GraphClient(GraphSettings(
+            tenant_id="tenant-id",
+            client_id="client-id",
+            client_secret="client-secret",
+            interval_seconds=15,
+        ))
+        err_body = b'{"error": {"code": "BadRequest", "message": "The query parameter \'$top\' is not supported."}}'
+        http_error = HTTPError(
+            url="https://graph.microsoft.com/v1.0/users/test/mailFolders/inbox/messages/delta",
+            code=400,
+            msg="Bad Request",
+            hdrs={},
+            fp=io.BytesIO(err_body),
+        )
+        with patch("backend.app.graph_sync.urlopen", side_effect=http_error):
+            with self.assertRaises(GraphSyncError) as ctx:
+                client._read_json(Request("https://graph.microsoft.com/v1.0/users/test"), retry=False)
+        self.assertIn("HTTP 400", str(ctx.exception))
+        self.assertIn("BadRequest", str(ctx.exception))
+        self.assertIn("$top", str(ctx.exception))
+
+    def test_mailbox_access_uses_delta_without_top_param(self):
+        from unittest.mock import patch
+
+        client = GraphClient(GraphSettings(
+            tenant_id="tenant-id",
+            client_id="client-id",
+            client_secret="client-secret",
+            interval_seconds=15,
+        ))
+        client._token = "tok"
+        client._token_expiry = float("inf")
+        seen_urls = []
+
+        def fake_read_json(request, retry=True):
+            seen_urls.append(request.full_url)
+            if request.full_url.endswith("/messages/delta?$select=id"):
+                return {"value": []}
+            return {"id": "inbox", "displayName": "Inbox"}
+
+        with patch.object(client, "_read_json", side_effect=fake_read_json):
+            res = client.test_mailbox_access("user@example.com", "inbox")
+        self.assertEqual(res["folderId"], "inbox")
+        self.assertEqual(len(seen_urls), 2)
+        self.assertNotIn("$top", seen_urls[1])
+
+    def test_send_reply_falls_back_to_sendmail_on_403_draft_permission(self):
+        from unittest.mock import patch
+
+        client = GraphClient(GraphSettings(
+            tenant_id="tenant-id",
+            client_id="client-id",
+            client_secret="client-secret",
+            interval_seconds=15,
+        ))
+        calls = []
+
+        def fake_send_json(url, method, payload=None, *, allow_empty=False):
+            calls.append((url, method, payload, allow_empty))
+            if url.endswith("/createReplyAll"):
+                raise GraphSyncError("Microsoft Graph request failed with HTTP 403: ErrorAccessDenied: Access is denied.")
+            return {}
+
+        with patch.object(client, "_send_json", side_effect=fake_send_json):
+            res = client.send_reply_or_forward(
+                "saravanan@sysnetsystem.in",
+                "msg-1",
+                mode="reply_all",
+                to_addresses=["a@example.com"],
+                cc_addresses=["b@example.com"],
+                bcc_addresses=[],
+                subject="Re: Check 12",
+                body_text="Test has been passed",
+            )
+        self.assertEqual(res["sentVia"], "sendMail")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1][0].endswith("/users/saravanan%40sysnetsystem.in/sendMail"))
+        self.assertEqual(calls[1][2]["message"]["subject"], "Re: Check 12")
 
 
 if __name__ == "__main__":

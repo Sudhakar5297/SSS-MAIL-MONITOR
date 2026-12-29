@@ -46,8 +46,68 @@ export const getDeliveries = (params = {}) => {
   const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value))
   return request(`/api/v1/deliveries?${query.toString()}`)
 }
-export const getDeliveryContent = (deliveryId) =>
-  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/content`)
+export const getDeliveryContent = (deliveryId, { readOnly = false } = {}) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/content${readOnly ? '?readonly=true' : ''}`)
+
+export const claimDelivery = (deliveryId) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/claim`, {
+    method: 'POST',
+  })
+
+export const releaseDelivery = (deliveryId) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/release`, {
+    method: 'POST',
+  })
+
+export const bulkAcknowledgeDeliveries = (deliveryIds) =>
+  request('/api/v1/deliveries/bulk-acknowledge', {
+    method: 'POST',
+    body: JSON.stringify({ deliveryIds }),
+  })
+
+export const bulkDeleteDeliveries = (deliveryIds) =>
+  request('/api/v1/deliveries/bulk-delete', {
+    method: 'POST',
+    body: JSON.stringify({ deliveryIds }),
+  })
+
+export const replyToDelivery = (deliveryId, payload) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/reply`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const createDeliveryTicket = (deliveryId, payload) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}/ticket`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export async function downloadDeliveryAttachment(deliveryId, attachmentId, filename) {
+  const accessToken = await getApiAccessToken()
+  const response = await fetch(
+    `/api/v1/deliveries/${encodeURIComponent(deliveryId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    },
+  )
+  if (!response.ok) {
+    throw new ApiError(`Unable to download attachment (${response.status}).`, {
+      status: response.status,
+    })
+  }
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename || 'attachment'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
 export const getHistory = () => request('/api/v1/history')
 export const getAlerts = () => request('/api/v1/alerts')
 
@@ -93,6 +153,11 @@ export const deleteConnectorMailbox = (mailboxId, { permanent = false } = {}) =>
 
 export const restoreConnectorMailbox = (mailboxId) =>
   request(`/api/v1/connectors/mailboxes/${encodeURIComponent(mailboxId)}/restore`, {
+    method: 'POST',
+  })
+
+export const syncConnectorMailbox = (mailboxId) =>
+  request(`/api/v1/connectors/mailboxes/${encodeURIComponent(mailboxId)}/sync`, {
     method: 'POST',
   })
 
@@ -220,3 +285,8 @@ export const reopenDelivery = (entry, reason) => request(`/api/v1/deliveries/${e
   method: 'POST',
   body: JSON.stringify({ expectedVersion: entry.version, reason }),
 })
+
+export const deleteDelivery = (deliveryId, { permanent = false } = {}) =>
+  request(`/api/v1/deliveries/${encodeURIComponent(deliveryId)}${permanent ? '?permanent=true' : ''}`, {
+    method: 'DELETE',
+  })

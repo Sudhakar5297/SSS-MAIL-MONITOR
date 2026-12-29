@@ -3,9 +3,13 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Forward,
+  MailOpen,
   MailPlus,
+  Reply,
   RotateCcw,
   Search,
+  Ticket,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { formatAppDateTime } from '../utils/emailTime.js'
@@ -20,7 +24,23 @@ function eventLabel(eventType) {
   if (eventType === 'mail.email.received') return 'Received'
   if (eventType === 'mail.email.reopened') return 'Reopened'
   if (eventType === 'mail.email.acknowledged') return 'Acknowledged'
+  if (eventType === 'email_replied') return 'Replied'
+  if (eventType === 'email_forwarded') return 'Forwarded'
+  if (eventType === 'ticket_created') return 'Ticket Created'
+  if (eventType === 'email_claimed') return 'Claimed'
+  if (eventType === 'email_released') return 'Released'
   return eventType
+}
+
+function eventHoverSummary(entry) {
+  const label = eventLabel(entry.eventType)
+  const when = formatAppDateTime(entry.occurredAt, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  return `${label} by ${entry.actor} · ${when}`
 }
 
 function isWithinDateFilter(isoTimestamp, datePreset, dateFrom, dateTo, timeFrom, timeTo) {
@@ -57,7 +77,7 @@ function isWithinDateFilter(isoTimestamp, datePreset, dateFrom, dateTo, timeFrom
   return true
 }
 
-export default function AuditHistoryView({ history, onReopen, mailboxPermissions = {}, canExport = false }) {
+export default function AuditHistoryView({ history, onReopen, onReadEmail, mailboxPermissions = {}, canExport = false }) {
   const [query, setQuery] = useState('')
   const [mailboxFilter, setMailboxFilter] = useState('all')
   const [eventTab, setEventTab] = useState('all')
@@ -336,36 +356,102 @@ export default function AuditHistoryView({ history, onReopen, mailboxPermissions
                           <th>Event</th>
                           <th>Occurred at</th>
                           <th>Reason / SLA</th>
-                          <th><span className="sr-only">Action</span></th>
+                          <th>Actions</th>
                         </tr>
                       </thead>
                       <tbody>
                         {group.entries.map((entry) => {
                           const canOfferReopen = entry.eventType === 'mail.email.acknowledged' && latestEventByDelivery.get(entry.deliveryId) === entry.id
                           const canReopen = Boolean(mailboxPermissions[entry.mailboxId]?.canReopen)
+                          const hoverText = eventHoverSummary(entry)
+                          const openable = Boolean(onReadEmail && entry.deliveryId && !entry.deletedAt)
+                          const openPayload = {
+                            id: entry.deliveryId,
+                            mailboxId: entry.mailboxId,
+                            mailboxName: entry.mailboxName,
+                            mailboxEmail: entry.mailboxEmail || '',
+                            subject: entry.subject,
+                            senderName: entry.senderName || entry.actor,
+                            senderAddress: entry.senderAddress || '',
+                            toRecipients: entry.toRecipients || '',
+                            ccRecipients: entry.ccRecipients || '',
+                            receivedAt: entry.receivedAt || entry.occurredAt,
+                            status: entry.status || 'acknowledged',
+                            folderName: entry.folderName || 'Inbox',
+                            providerMessageId: entry.providerMessageId || '',
+                            readOnly: true,
+                          }
                           return (
                             <tr key={entry.id}>
-                              <td><span className="table-subject">{entry.subject}</span></td>
                               <td>
-                                <span className="audit-engineer">
+                                {openable ? (
+                                  <button type="button" className="subject-link-btn table-subject" onClick={() => onReadEmail(openPayload)}>
+                                    {entry.subject}
+                                  </button>
+                                ) : (
+                                  <span className="table-subject">{entry.subject}</span>
+                                )}
+                              </td>
+                              <td>
+                                <span className="audit-engineer" title={hoverText}>
                                   <span className="audit-avatar">{entry.actor.split(' ').map((word) => word[0]).join('').slice(0, 2)}</span>
                                   {entry.actor}
                                 </span>
                               </td>
                               <td>
-                                <span className={entry.eventType === 'mail.email.reopened' ? 'audit-reopened' : entry.eventType === 'mail.email.received' ? 'audit-received' : 'audit-success'}>
-                                  {entry.eventType === 'mail.email.reopened' ? <RotateCcw size={14} /> : entry.eventType === 'mail.email.received' ? <MailPlus size={14} /> : <CheckCircle2 size={14} />}
+                                <span
+                                  className={`audit-tooltip-badge ${
+                                    entry.eventType === 'mail.email.reopened'
+                                      ? 'audit-reopened'
+                                      : entry.eventType === 'mail.email.received'
+                                        ? 'audit-received'
+                                        : 'audit-success'
+                                  }`}
+                                  title={hoverText}
+                                  data-tooltip={hoverText}
+                                >
+                                  {entry.eventType === 'mail.email.reopened' ? (
+                                    <RotateCcw size={14} />
+                                  ) : entry.eventType === 'mail.email.received' ? (
+                                    <MailPlus size={14} />
+                                  ) : entry.eventType === 'email_replied' ? (
+                                    <Reply size={14} />
+                                  ) : entry.eventType === 'email_forwarded' ? (
+                                    <Forward size={14} />
+                                  ) : entry.eventType === 'ticket_created' ? (
+                                    <Ticket size={14} />
+                                  ) : (
+                                    <CheckCircle2 size={14} />
+                                  )}
                                   {eventLabel(entry.eventType)}
                                 </span>
                               </td>
                               <td>{formatAppDateTime(entry.occurredAt, { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</td>
                               <td><span className={entry.breached ? 'audit-breach' : ''}>{entry.reason || (entry.breached ? 'Acknowledged after SLA due time' : '—')}</span></td>
                               <td>
-                                {canOfferReopen && (
-                                  <button className="table-reopen" disabled={!canReopen} title="A supervisor grant for this mailbox is required to reopen" onClick={() => onReopen(entry)}>
-                                    <RotateCcw size={12} /> Reopen
-                                  </button>
-                                )}
+                                <div className="row-action-btns">
+                                  {openable && (
+                                    <button
+                                      type="button"
+                                      className="export-button"
+                                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                                      onClick={() => onReadEmail(openPayload)}
+                                      title="View email (read-only)"
+                                    >
+                                      <MailOpen size={12} /> Open
+                                    </button>
+                                  )}
+                                  {canOfferReopen && (
+                                    <button
+                                      className="table-reopen"
+                                      disabled={!canReopen}
+                                      title={canReopen ? `Acknowledged by ${entry.actor} — click to reopen` : 'A supervisor grant for this mailbox is required to reopen'}
+                                      onClick={() => onReopen(entry)}
+                                    >
+                                      <RotateCcw size={12} /> Reopen
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           )

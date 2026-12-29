@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, CheckCircle2, Clock3, Download, ExternalLink, Search } from 'lucide-react'
+import { AlertTriangle, Check, CheckCircle2, Clock3, Download, MailOpen, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { formatAppDateTime, isLate, waitText } from '../utils/emailTime.js'
 
@@ -26,7 +26,6 @@ export default function SlaBreachesView({
   history = [],
   now,
   onAcknowledge,
-  onOpen,
   onReadEmail,
   acknowledgingIds = [],
   permissions = {},
@@ -250,9 +249,9 @@ export default function SlaBreachesView({
                           type="button"
                           className="export-button"
                           style={{ height: 28, padding: '0 10px', fontSize: 12 }}
-                          onClick={() => onOpen(email)}
+                          onClick={() => onReadEmail?.(email)}
                         >
-                          <ExternalLink size={12} /> Open
+                          <MailOpen size={12} /> Open
                         </button>
                       </div>
                     </td>

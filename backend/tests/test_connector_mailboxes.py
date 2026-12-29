@@ -11,9 +11,17 @@ os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://postgres:postgres@12
 
 from backend.app.auth import LOCAL_TENANT_ID
 from backend.app.database import Base
-from backend.app.main import configure_connector_mailbox, connector_status, delete_connector_mailbox
+from backend.app.main import (
+    bulk_acknowledge_deliveries,
+    bulk_delete_deliveries,
+    claim_delivery,
+    configure_connector_mailbox,
+    connector_status,
+    delete_connector_mailbox,
+    release_delivery,
+)
 from backend.app.models import AlertSchedule, AuditEvent, Delivery, GraphSyncCursor, Mailbox, MailboxGrant
-from backend.app.schemas import ConnectorMailboxRequest
+from backend.app.schemas import BulkDeliveryActionRequest, ConnectorMailboxRequest
 from backend.app.workflow import WorkflowError
 
 
@@ -216,6 +224,99 @@ class ConnectorMailboxTests(unittest.TestCase):
         self.assertEqual(len(status["mailboxes"]), 1)
         self.assertTrue(status["mailboxes"][0]["includeSubfolders"])
         self.assertEqual(status["mailboxes"][0]["subfolderCount"], 1)
+
+    def test_readding_soft_deleted_mailbox_restores_mailbox_and_cursor(self):
+        mailbox = self.create_mailbox()
+        self.session.add(GraphSyncCursor(
+            id="c-deleted",
+            mailbox_id=mailbox.id,
+            folder_id="inbox",
+            folder_name="Inbox",
+            initial_sync_from=datetime(2026, 12, 22, tzinfo=timezone.utc),
+            enabled=True,
+        ))
+        self.session.commit()
+
+        with patch("backend.app.main._require_application_permission"):
+            delete_connector_mailbox(mailbox.id, self.session, self.user)
+
+        self.session.refresh(mailbox)
+        self.assertIsNotNone(mailbox.deleted_at)
+        self.assertFalse(mailbox.enabled)
+
+        result = self.configure(self.request())
+        self.session.refresh(mailbox)
+        self.assertEqual(result["id"], mailbox.id)
+        self.assertIsNone(mailbox.deleted_at)
+        self.assertTrue(mailbox.enabled)
+        self.assertEqual(mailbox.category, "Helpdesk")
+        cursor = self.session.scalar(select(GraphSyncCursor))
+        self.assertTrue(cursor.enabled)
+
+    def test_bulk_acknowledge_and_bulk_delete(self):
+        from types import SimpleNamespace
+
+        mailbox = self.create_mailbox()
+        d1 = Delivery(
+            id="d-bulk-1",
+            mailbox_id=mailbox.id,
+            provider_message_id="msg-1",
+            subject="Issue 1",
+            sender_name="Alex",
+            sender_address="alex@example.com",
+            received_at=datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc),
+            due_at=datetime(2026, 12, 22, 0, 20, tzinfo=timezone.utc),
+            status="pending",
+            version=1,
+            reopen_cycle=0,
+            is_read=False,
+        )
+        d2 = Delivery(
+            id="d-bulk-2",
+            mailbox_id=mailbox.id,
+            provider_message_id="msg-2",
+            subject="Issue 2",
+            sender_name="Alex",
+            sender_address="alex@example.com",
+            received_at=datetime(2026, 12, 22, 0, 1, tzinfo=timezone.utc),
+            due_at=datetime(2026, 12, 22, 0, 21, tzinfo=timezone.utc),
+            status="pending",
+            version=1,
+            reopen_cycle=0,
+            is_read=False,
+        )
+        self.session.add_all([d1, d2])
+        self.session.commit()
+
+        user = {"tid": LOCAL_TENANT_ID, "oid": "eng-a", "name": "Engineer A"}
+        scope = SimpleNamespace(
+            view_ids={mailbox.id},
+            acknowledge_ids={mailbox.id},
+            reopen_ids=set(),
+            export_ids=set(),
+            configure_ids=set(),
+            history_all_ids={mailbox.id},
+            history_own_ids=set(),
+            aggregate_mailbox_ids=set(),
+            permissions={},
+        )
+
+        with patch("backend.app.main.resolve_effective_mailbox_access", return_value=scope):
+            bulk_ack = bulk_acknowledge_deliveries(
+                BulkDeliveryActionRequest(deliveryIds=[d1.id, d2.id]),
+                self.session,
+                user,
+            )
+            self.assertEqual(bulk_ack["count"], 2)
+            self.assertEqual(set(bulk_ack["acknowledgedIds"]), {d1.id, d2.id})
+
+            bulk_del = bulk_delete_deliveries(
+                BulkDeliveryActionRequest(deliveryIds=[d1.id, d2.id]),
+                self.session,
+                user,
+            )
+            self.assertEqual(bulk_del["count"], 2)
+            self.assertEqual(set(bulk_del["deletedIds"]), {d1.id, d2.id})
 
 
 if __name__ == "__main__":

@@ -201,6 +201,9 @@ def reopen_delivery(
             status="pending",
             acknowledged_at=None,
             acknowledged_by=None,
+            claimed_by_id=None,
+            claimed_by_name=None,
+            claimed_at=None,
             version=Delivery.version + 1,
             reopen_cycle=Delivery.reopen_cycle + 1,
         )

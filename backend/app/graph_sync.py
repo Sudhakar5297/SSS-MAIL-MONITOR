@@ -1,4 +1,6 @@
+import base64
 from datetime import datetime, timedelta, timezone
+import html
 import json
 import logging
 import os
@@ -17,12 +19,12 @@ from sqlalchemy.orm import Session, joinedload
 load_dotenv(Path(__file__).resolve().parents[1] / ".env.worker")
 
 from .database import SessionLocal, engine
-from .models import Delivery, GraphSyncCursor, Mailbox, utc_now
+from .models import AlertSchedule, Delivery, GraphSyncCursor, Mailbox, utc_now
 from .workflow import record_deliveries_received
 
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
-GRAPH_SELECT = "id,subject,from,receivedDateTime,isRead,webLink"
+GRAPH_SELECT = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,webLink"
 GRAPH_MESSAGE_SELECT = (
     f"{GRAPH_SELECT},sentDateTime,createdDateTime,lastModifiedDateTime,isDraft"
 )
@@ -66,12 +68,53 @@ class GraphClient:
         self._token = None
         self._token_expiry = 0.0
 
-    def _read_json(self, request: Request, retry: bool) -> dict:
+    def _token_roles(self) -> list[str]:
+        if not self._token or "." not in self._token:
+            return []
+        try:
+            payload_b64 = self._token.split(".")[1]
+            payload_b64 += "=" * (-len(payload_b64) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+            roles = claims.get("roles")
+            return [str(r) for r in roles] if isinstance(roles, list) else []
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            return []
+
+    @staticmethod
+    def _parse_http_error(error: HTTPError) -> GraphSyncError:
+        detail = ""
+        try:
+            raw_body = error.read().decode("utf-8", errors="replace")
+            parsed_error = json.loads(raw_body) if raw_body.strip() else {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            parsed_error = {}
+        if isinstance(parsed_error, dict):
+            graph_err = parsed_error.get("error")
+            if isinstance(graph_err, dict):
+                code = str(graph_err.get("code") or "").strip()
+                msg = str(graph_err.get("message") or "").strip()
+                detail = f"{code}: {msg}" if code and msg else (msg or code)
+            elif isinstance(graph_err, str):
+                desc = str(parsed_error.get("error_description") or "").strip()
+                detail = f"{graph_err}: {desc}" if desc else graph_err
+        if error.code == 403 and "Access is denied" in detail:
+            detail = f"{detail} (Ensure Mail.Send Application permission with Admin Consent is granted if sending mail.)"
+        message = (
+            f"Microsoft Graph request failed with HTTP {error.code}: {detail}"
+            if detail
+            else f"Microsoft Graph request failed with HTTP {error.code}."
+        )
+        return GraphSyncError(message)
+
+    def _read_json(self, request: Request, retry: bool, *, allow_empty: bool = False) -> dict:
         attempts = 4 if retry else 1
         for attempt in range(attempts):
             try:
                 with urlopen(request, timeout=20) as response:
-                    payload = json.loads(response.read())
+                    raw = response.read()
+                    if allow_empty and not raw.strip():
+                        return {}
+                    payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise GraphSyncError("Microsoft Graph returned an invalid response.")
                 return payload
@@ -81,7 +124,7 @@ class GraphClient:
                     delay = int(retry_after) if retry_after.isdigit() else 2 ** attempt
                     time.sleep(min(delay, 30))
                     continue
-                raise GraphSyncError(f"Microsoft Graph request failed with HTTP {error.code}.") from error
+                raise self._parse_http_error(error) from error
             except (URLError, TimeoutError, OSError) as error:
                 if retry and attempt + 1 < attempts:
                     time.sleep(2 ** attempt)
@@ -95,6 +138,22 @@ class GraphClient:
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise GraphSyncError("Microsoft Graph returned invalid JSON.") from error
         raise GraphSyncError("Microsoft Graph request failed after retries.")
+
+    def _send_json(self, url: str, method: str, payload: dict | None = None, *, allow_empty: bool = False) -> dict:
+        self._validate_graph_url(url)
+        data = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        request = Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {self._get_token()}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Prefer": 'IdType="ImmutableId"',
+            },
+        )
+        return self._read_json(request, retry=True, allow_empty=allow_empty)
 
     def _get_token(self) -> str:
         if self._token and time.monotonic() < self._token_expiry:
@@ -199,7 +258,11 @@ class GraphClient:
         mailbox = quote(mailbox_email, safe="")
         message_id = quote(provider_message_id, safe="")
         query = urlencode({
-            "$select": "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,bodyPreview,hasAttachments,webLink",
+            "$select": (
+                "id,subject,from,replyTo,toRecipients,ccRecipients,"
+                "receivedDateTime,body,bodyPreview,hasAttachments,webLink,"
+                "internetMessageId,conversationId"
+            ),
         })
         url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}?{query}"
         self._validate_graph_url(url)
@@ -209,6 +272,167 @@ class GraphClient:
             "Prefer": 'IdType="ImmutableId"',
         })
         return self._read_json(request, retry=True)
+
+    def get_message_attachments(self, mailbox_email: str, provider_message_id: str) -> list[dict]:
+        mailbox = quote(mailbox_email, safe="")
+        message_id = quote(provider_message_id, safe="")
+        query = urlencode({"$select": "id,name,contentType,size,isInline"})
+        url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}/attachments?{query}"
+        self._validate_graph_url(url)
+        request = Request(url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "application/json",
+            "Prefer": 'IdType="ImmutableId"',
+        })
+        payload = self._read_json(request, retry=True)
+        items = payload.get("value")
+        return items if isinstance(items, list) else []
+
+    def get_attachment_content(
+        self,
+        mailbox_email: str,
+        provider_message_id: str,
+        attachment_id: str,
+    ) -> dict:
+        mailbox = quote(mailbox_email, safe="")
+        message_id = quote(provider_message_id, safe="")
+        att_id = quote(attachment_id, safe="")
+        url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}/attachments/{att_id}"
+        self._validate_graph_url(url)
+        request = Request(url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "application/json",
+            "Prefer": 'IdType="ImmutableId"',
+        })
+        return self._read_json(request, retry=True)
+
+    def _raise_send_forbidden(self, send_error: GraphSyncError) -> None:
+        roles = self._token_roles()
+        roles_text = ", ".join(roles) if roles else "none"
+        if "Mail.Send" not in roles:
+            raise GraphSyncError(
+                f"{send_error} [Token roles for client {self.settings.client_id}: {roles_text}. "
+                "Mail.Send (Application) with Admin Consent is not in the token yet.]"
+            ) from send_error
+        raise GraphSyncError(
+            f"{send_error} [Token already has Mail.Send ({roles_text}), so Exchange Online "
+            "ApplicationAccessPolicy / RBAC for Applications is blocking send for this mailbox.]"
+        ) from send_error
+
+    def send_reply_or_forward(
+        self,
+        mailbox_email: str,
+        provider_message_id: str,
+        *,
+        mode: str,
+        to_addresses: list[str],
+        cc_addresses: list[str],
+        bcc_addresses: list[str],
+        subject: str,
+        body_text: str,
+        attachments: list[dict] | None = None,
+    ) -> dict:
+        action_map = {
+            "reply": "createReply",
+            "reply_all": "createReplyAll",
+            "forward": "createForward",
+        }
+        action = action_map.get(mode)
+        if not action:
+            raise GraphSyncError("Unsupported mail action.")
+        mailbox = quote(mailbox_email, safe="")
+        message_id = quote(provider_message_id, safe="")
+        safe_reply_html = html.escape(body_text).replace("\r\n", "\n").replace("\n", "<br>")
+        reply_block = (
+            '<div style="font-family:\'Segoe UI\',system-ui,sans-serif;font-size:14px;'
+            f'line-height:1.6;color:#0f172a;">{safe_reply_html}</div>'
+        )
+        draft_url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}/{action}"
+        try:
+            draft = self._send_json(draft_url, "POST", {})
+        except GraphSyncError as error:
+            if "HTTP 403" not in str(error):
+                raise
+            # createReply/createReplyAll/createForward requires Mail.ReadWrite to create a draft.
+            # Fall back to /sendMail when only Mail.Send Application permission is granted.
+            send_mail_url = f"{GRAPH_ROOT}/users/{mailbox}/sendMail"
+            message_payload: dict = {
+                "subject": subject,
+                "body": {"contentType": "HTML", "content": reply_block},
+                "toRecipients": [{"emailAddress": {"address": addr}} for addr in to_addresses if addr],
+                "ccRecipients": [{"emailAddress": {"address": addr}} for addr in cc_addresses if addr],
+                "bccRecipients": [{"emailAddress": {"address": addr}} for addr in bcc_addresses if addr],
+            }
+            if attachments:
+                message_payload["attachments"] = [
+                    {
+                        "@odata.type": "#microsoft.graph.fileAttachment",
+                        "name": item["name"],
+                        "contentType": item.get("contentType") or "application/octet-stream",
+                        "contentBytes": item["contentBytes"],
+                    }
+                    for item in attachments
+                ]
+            try:
+                self._send_json(
+                    send_mail_url,
+                    "POST",
+                    {"message": message_payload, "saveToSentItems": True},
+                    allow_empty=True,
+                )
+            except GraphSyncError as send_error:
+                if "HTTP 403" in str(send_error):
+                    self._raise_send_forbidden(send_error)
+                raise
+            return {
+                "draftId": None,
+                "internetMessageId": None,
+                "conversationId": None,
+                "sentVia": "sendMail",
+            }
+
+        draft_id = draft.get("id")
+        if not isinstance(draft_id, str) or not draft_id:
+            raise GraphSyncError("Microsoft Graph did not return a reply draft ID.")
+
+        existing_body = ""
+        draft_body = draft.get("body")
+        if isinstance(draft_body, dict) and isinstance(draft_body.get("content"), str):
+            existing_body = draft_body["content"]
+        combined_html = reply_block + (f"<br>{existing_body}" if existing_body else "")
+        encoded_draft_id = quote(draft_id, safe="")
+        patch_url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{encoded_draft_id}"
+        patch_payload = {
+            "subject": subject,
+            "toRecipients": [{"emailAddress": {"address": addr}} for addr in to_addresses if addr],
+            "ccRecipients": [{"emailAddress": {"address": addr}} for addr in cc_addresses if addr],
+            "bccRecipients": [{"emailAddress": {"address": addr}} for addr in bcc_addresses if addr],
+            "body": {"contentType": "HTML", "content": combined_html},
+        }
+        self._send_json(patch_url, "PATCH", patch_payload)
+
+        if attachments:
+            att_url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{encoded_draft_id}/attachments"
+            for item in attachments:
+                self._send_json(att_url, "POST", {
+                    "@odata.type": "#microsoft.graph.fileAttachment",
+                    "name": item["name"],
+                    "contentType": item.get("contentType") or "application/octet-stream",
+                    "contentBytes": item["contentBytes"],
+                })
+
+        send_url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{encoded_draft_id}/send"
+        try:
+            self._send_json(send_url, "POST", {}, allow_empty=True)
+        except GraphSyncError as send_error:
+            if "HTTP 403" in str(send_error):
+                self._raise_send_forbidden(send_error)
+            raise
+        return {
+            "draftId": draft_id,
+            "internetMessageId": draft.get("internetMessageId"),
+            "conversationId": draft.get("conversationId"),
+        }
 
     def test_mailbox_access(self, mailbox_email: str, folder_id: str) -> dict:
         mailbox = quote(mailbox_email, safe="")
@@ -226,7 +450,7 @@ class GraphClient:
 
         delta_url = (
             f"{GRAPH_ROOT}/users/{mailbox}/mailFolders/{folder}/messages/delta"
-            "?$select=id&$top=1"
+            "?$select=id"
         )
         self._validate_graph_url(delta_url)
         delta_request = Request(delta_url, headers={
@@ -287,6 +511,42 @@ class GraphClient:
 
         return collected
 
+    def list_folder_message_ids(
+        self,
+        mailbox_email: str,
+        folder_id: str,
+        initial_sync_from: datetime | None = None,
+    ) -> set[str]:
+        mailbox = quote(mailbox_email, safe="")
+        encoded_folder = quote(folder_id, safe="")
+        params = {"$select": "id", "$top": "200"}
+        if initial_sync_from is not None:
+            sync_dt = (
+                initial_sync_from.replace(tzinfo=timezone.utc)
+                if initial_sync_from.tzinfo is None
+                else initial_sync_from.astimezone(timezone.utc)
+            )
+            params["$filter"] = f"receivedDateTime ge {sync_dt.isoformat().replace('+00:00', 'Z')}"
+        url: str | None = f"{GRAPH_ROOT}/users/{mailbox}/mailFolders/{encoded_folder}/messages?{urlencode(params)}"
+        ids: set[str] = set()
+        while url:
+            self._validate_graph_url(url)
+            request = Request(url, headers={
+                "Authorization": f"Bearer {self._get_token()}",
+                "Accept": "application/json",
+                "Prefer": 'IdType="ImmutableId"',
+            })
+            payload = self._read_json(request, retry=True)
+            messages = payload.get("value")
+            if not isinstance(messages, list):
+                raise GraphSyncError("Microsoft Graph returned an invalid folder messages response.")
+            for item in messages:
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+                    ids.add(item["id"])
+            next_link = payload.get("@odata.nextLink")
+            url = next_link if isinstance(next_link, str) and next_link else None
+        return ids
+
 
 def _parse_received_at(value) -> datetime:
     if not isinstance(value, str):
@@ -324,6 +584,26 @@ def _message_provider_id(message: dict) -> str:
     if not isinstance(provider_id, str) or not provider_id or len(provider_id) > 512:
         raise GraphSyncError("A Graph message has an invalid provider message ID.")
     return provider_id
+
+
+def _join_recipient_addresses(message: dict, key: str, fallback: str | None = None) -> str:
+    if key not in message:
+        return fallback or ""
+    items = message.get(key)
+    if not isinstance(items, list):
+        return ""
+    parts: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        email_obj = item.get("emailAddress")
+        if not isinstance(email_obj, dict):
+            continue
+        addr = str(email_obj.get("address") or "").strip()
+        name = str(email_obj.get("name") or "").strip()
+        if addr:
+            parts.append(f"{name} <{addr}>" if name and name.lower() != addr.lower() else addr)
+    return ", ".join(parts)[:2000]
 
 
 def _message_metadata(
@@ -368,6 +648,12 @@ def _message_metadata(
         "subject": subject,
         "sender_name": sender_name,
         "sender_address": sender_address,
+        "to_recipients": _join_recipient_addresses(
+            message, "toRecipients", existing.to_recipients if existing else ""
+        ),
+        "cc_recipients": _join_recipient_addresses(
+            message, "ccRecipients", existing.cc_recipients if existing else ""
+        ),
         "received_at": existing.received_at if existing else _resolve_received_at(
             message, fallback_now=fallback_now
         ),
@@ -380,6 +666,8 @@ def _update_delivery_metadata(delivery: Delivery, metadata: dict) -> None:
     delivery.subject = metadata["subject"]
     delivery.sender_name = metadata["sender_name"]
     delivery.sender_address = metadata["sender_address"]
+    delivery.to_recipients = metadata["to_recipients"]
+    delivery.cc_recipients = metadata["cc_recipients"]
     delivery.is_read = metadata["is_read"]
     delivery.outlook_url = metadata["outlook_url"]
 
@@ -401,6 +689,15 @@ def sync_folder(
         added_by_provider_id = {}
         for message in messages:
             if "@removed" in message:
+                removed_id = message.get("id")
+                if isinstance(removed_id, str) and removed_id:
+                    removed_delivery = session.scalar(select(Delivery).where(
+                        Delivery.mailbox_id == mailbox.id,
+                        Delivery.provider_message_id == removed_id,
+                    ))
+                    if removed_delivery is not None and removed_delivery.deleted_at is None:
+                        removed_delivery.deleted_at = synced_at
+                        removed_delivery.deleted_by = "mailbox_sync_removed"
                 continue
             provider_id = _message_provider_id(message)
             if provider_id in added_by_provider_id:
@@ -409,6 +706,7 @@ def sync_folder(
                     delivery,
                     _message_metadata(message, existing=delivery),
                 )
+                delivery.folder_name = cursor.folder_name
                 continue
             existing = session.scalar(select(Delivery).where(
                 Delivery.mailbox_id == mailbox.id,
@@ -419,6 +717,9 @@ def sync_folder(
                     existing,
                     _message_metadata(message, existing=existing),
                 )
+                existing.folder_name = cursor.folder_name
+                existing.deleted_at = None
+                existing.deleted_by = None
                 continue
 
             if message.get("isDraft") is True:
@@ -447,6 +748,7 @@ def sync_folder(
                 status="pending",
                 version=1,
                 reopen_cycle=0,
+                folder_name=cursor.folder_name,
                 **metadata,
             )
             session.add(delivery)
@@ -523,6 +825,85 @@ def discover_subfolder_cursors(
     return created
 
 
+def reconcile_mailbox_deliveries(
+    session: Session,
+    graph_client: GraphClient,
+    mailbox_id: str,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    current_now = now or utc_now()
+    cursors = session.scalars(
+        select(GraphSyncCursor)
+        .options(joinedload(GraphSyncCursor.mailbox))
+        .where(GraphSyncCursor.mailbox_id == mailbox_id, GraphSyncCursor.enabled.is_(True))
+    ).all()
+    if not cursors:
+        return {"updatedFolders": 0, "softDeleted": 0}
+
+    folder_by_msg_id: dict[str, str] = {}
+    min_sync_from: datetime | None = None
+    for cursor in cursors:
+        sync_from = (
+            cursor.initial_sync_from.replace(tzinfo=timezone.utc)
+            if cursor.initial_sync_from.tzinfo is None
+            else cursor.initial_sync_from.astimezone(timezone.utc)
+        )
+        if min_sync_from is None or sync_from < min_sync_from:
+            min_sync_from = sync_from
+        msg_ids = graph_client.list_folder_message_ids(
+            cursor.mailbox.email,
+            cursor.folder_id,
+            cursor.initial_sync_from,
+        )
+        for msg_id in msg_ids:
+            folder_by_msg_id[msg_id] = cursor.folder_name
+
+    deliveries = session.scalars(
+        select(Delivery).where(
+            Delivery.mailbox_id == mailbox_id,
+            Delivery.deleted_at.is_(None),
+        )
+    ).all()
+
+    updated_folders = 0
+    soft_deleted = 0
+    deleted_ids: list[str] = []
+    for delivery in deliveries:
+        if not delivery.provider_message_id:
+            continue
+        live_folder = folder_by_msg_id.get(delivery.provider_message_id)
+        if live_folder is not None:
+            if delivery.folder_name != live_folder:
+                delivery.folder_name = live_folder
+                updated_folders += 1
+        else:
+            rec_at = (
+                delivery.received_at.replace(tzinfo=timezone.utc)
+                if delivery.received_at.tzinfo is None
+                else delivery.received_at.astimezone(timezone.utc)
+            )
+            if min_sync_from is None or rec_at >= min_sync_from:
+                delivery.deleted_at = current_now
+                delivery.deleted_by = "mailbox_sync_reconciled"
+                soft_deleted += 1
+                deleted_ids.append(delivery.id)
+
+    if deleted_ids:
+        schedules = session.scalars(
+            select(AlertSchedule).where(
+                AlertSchedule.delivery_id.in_(deleted_ids),
+                AlertSchedule.status.in_(("pending", "retrying")),
+            )
+        ).all()
+        for schedule in schedules:
+            schedule.status = "cancelled"
+            schedule.updated_at = current_now
+
+    if updated_folders or soft_deleted:
+        session.commit()
+    return {"updatedFolders": updated_folders, "softDeleted": soft_deleted}
+
+
 def run_sync_cycle(graph_client: GraphClient) -> None:
     with SessionLocal() as session:
         parent_cursors = session.scalars(
@@ -576,6 +957,18 @@ def run_sync_cycle(graph_client: GraphClient) -> None:
                     "Graph sync failed for mailbox %s folder %s: %s",
                     cursor.mailbox.email,
                     cursor.folder_name,
+                    error,
+                )
+
+        synced_mailbox_ids = list({cursor.mailbox_id for cursor in cursors})
+        for mb_id in synced_mailbox_ids:
+            try:
+                reconcile_mailbox_deliveries(session, graph_client, mb_id)
+            except GraphSyncError as error:
+                session.rollback()
+                LOGGER.warning(
+                    "Folder/deletion reconciliation failed for mailbox %s: %s",
+                    mb_id,
                     error,
                 )
 
