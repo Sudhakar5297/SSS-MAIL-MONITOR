@@ -2514,6 +2514,203 @@ body, #root .app-shell, #root .app-body, #root .main-content {
   background: #eef2ff;
 }
 
+#root .sidebar-missed-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+#root .auth-brand-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+#root .auth-brand-banner img {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  background: #ffffff;
+  padding: 4px;
+  object-fit: contain;
+}
+
+#root .auth-brand-banner strong {
+  display: block;
+  font-size: 15px;
+  letter-spacing: 0.6px;
+  color: #ffffff;
+}
+
+#root .auth-brand-banner span {
+  display: block;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+#root .auth-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 24px;
+}
+
+#root .auth-feature-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+}
+
+#root .auth-feature-item svg {
+  color: #60a5fa;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+#root .auth-feature-item b {
+  display: block;
+  font-size: 13px;
+  color: #ffffff;
+}
+
+#root .auth-feature-item small {
+  display: block;
+  font-size: 11.5px;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+@media (max-width: 640px) {
+  #root .auth-feature-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+#root .connector-mb-card-list {
+  display: grid;
+  gap: 14px;
+}
+
+#root .connector-mb-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px;
+  background: #ffffff;
+  display: grid;
+  gap: 14px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+#root .connector-mb-card:hover {
+  border-color: #cbd5e1;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+}
+
+#root .connector-mb-card.is-deleted {
+  background: #fafafa;
+  opacity: 0.85;
+}
+
+#root .connector-mb-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+#root .connector-mb-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+#root .connector-mb-identity b {
+  font-size: 15px;
+  color: var(--ink);
+}
+
+#root .connector-mb-identity small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+#root .connector-mb-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--line);
+}
+
+#root .connector-mb-meta-grid > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+#root .connector-mb-meta-grid span {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+}
+
+#root .connector-mb-meta-grid b {
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#root .connector-mb-meta-grid small {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#root .connector-mb-edit-box {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+}
+
+@media (max-width: 960px) {
+  #root .connector-mb-meta-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  #root .connector-mb-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 5-card aligned KPI grid */
 #root .kpi-grid.kpi-grid-5 {
   grid-template-columns: repeat(5, minmax(0, 1fr));

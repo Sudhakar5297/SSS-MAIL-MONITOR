@@ -12,6 +12,7 @@ import EmailReaderModal from './components/EmailReaderModal.jsx'
 import TvDisplayView from './components/TvDisplayView.jsx'
 import AuditHistoryView from './components/AuditHistoryView.jsx'
 import AlertsView from './components/AlertsView.jsx'
+import MissedAlertsView from './components/MissedAlertsView.jsx'
 import ReportsView from './components/ReportsView.jsx'
 import SlaBreachesView from './components/SlaBreachesView.jsx'
 import SignInScreen from './components/SignInScreen.jsx'
@@ -29,6 +30,7 @@ import {
   getDashboard,
   getDeliveries,
   getHistory,
+  getMissedAlerts,
   reopenDelivery,
 } from './api/mailMonitor.js'
 import { DEFAULT_TIMEZONE, formatAppDate, formatAppTime, setActiveTimezone } from './utils/emailTime.js'
@@ -73,6 +75,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
   const [detailEmails, setDetailEmails] = useState([])
   const [history, setHistory] = useState([])
   const [alerts, setAlerts] = useState([])
+  const [missedAlerts, setMissedAlerts] = useState([])
   const [acknowledgingIds, setAcknowledgingIds] = useState([])
   const [activeView, setActiveView] = useState(() => localStorage.getItem('startPage') || 'dashboard')
   const [selectedId, setSelectedId] = useState('')
@@ -93,7 +96,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
     if (quiet) setRefreshing(true)
     try {
       const nextDashboard = await getDashboard()
-      const [deliveryPage, historyPage, alertsPage] = await Promise.all([
+      const [deliveryPage, historyPage, alertsPage, missedPage] = await Promise.all([
         nextDashboard.permissions?.canViewMail
           ? getDeliveries({ status: 'pending', limit: '50' })
           : Promise.resolve({ items: [], nextCursor: null }),
@@ -102,6 +105,9 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
           : Promise.resolve({ items: [] }),
         nextDashboard.permissions?.canViewMail || nextDashboard.permissions?.canViewAggregate
           ? getAlerts().catch(() => ({ items: [] }))
+          : Promise.resolve({ items: [] }),
+        nextDashboard.permissions?.canViewMail || nextDashboard.permissions?.canViewAggregate
+          ? getMissedAlerts().catch(() => ({ items: [] }))
           : Promise.resolve({ items: [] }),
       ])
       setSelectedId((current) =>
@@ -118,6 +124,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
       })
       setHistory(historyPage.items)
       setAlerts(alertsPage.items ?? [])
+      setMissedAlerts(missedPage.items ?? [])
       setActiveTimezone(nextDashboard.reportTimezone || DEFAULT_TIMEZONE)
       const serverTime = Date.parse(nextDashboard.serverTime)
       serverOffset.current = serverTime - Date.now()
@@ -147,7 +154,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
 
   useEffect(() => {
     const initialLoad = window.setTimeout(() => loadSnapshot(), 0)
-    const poller = window.setInterval(() => loadSnapshot({ quiet: true }), 5000)
+    const poller = window.setInterval(() => loadSnapshot({ quiet: true }), 30000)
     const clock = window.setInterval(() => setNow(Date.now() + serverOffset.current), 1000)
     return () => {
       window.clearTimeout(initialLoad)
@@ -285,7 +292,7 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
   }
 
   const pageTitles = {
-    dashboard: ['Operations dashboard', 'Mailbox acknowledgement status · server-polled every 5 seconds'],
+    dashboard: ['Operations dashboard', 'Mailbox acknowledgement status · server-polled every 30 seconds'],
     mailboxes: ['Mailbox view', 'Select a shared inbox to inspect its current status'],
     settings: ['Settings', 'Application configuration and required controls'],
     connector: ['Mailbox Connector', 'Microsoft 365 ingestion setup'],
@@ -294,11 +301,11 @@ function MonitorApp({ account, onSignOut, isDirectSession = directAuthEnabled })
   return <div className="app-shell">
     <Navbar lastUpdated={lastUpdated} overdueCount={dashboard?.overdueCount ?? 0} pendingCount={dashboard?.pendingCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode ?? 'unavailable'} onRefresh={refresh} refreshing={refreshing} userName={account.name || account.username} userEmail={account.username} onSignOut={onSignOut} userRole={account.role || account.roles?.join(', ')} />
     <div className="app-body">
-      <Sidebar activeView={activeView} onNavigate={setActiveView} pendingCount={dashboard?.pendingCount ?? 0} overdueCount={dashboard?.overdueCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode} permissions={dashboard?.permissions} />
+      <Sidebar activeView={activeView} onNavigate={setActiveView} pendingCount={dashboard?.pendingCount ?? 0} overdueCount={dashboard?.overdueCount ?? 0} connectedCount={dashboard?.connectedMailboxes ?? 0} totalMailboxes={dashboard?.totalMailboxes ?? 0} sourceMode={dashboard?.sourceMode} permissions={dashboard?.permissions} missedAlertsCount={dashboard?.missedAlertsCount ?? missedAlerts.length} />
       <main className="main-content">
         <div className="main-inner">
           {error && <div className="api-error" role="alert"><b>Monitor API unavailable or stale</b><span>{error}</span><button onClick={refresh}>Retry</button></div>}
-          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} onReadEmail={(item) => setReaderEmail({ ...item, readOnly: true })} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'reports' ? <ReportsView mailboxes={dashboard.mailboxes} history={history} alerts={alerts} stats={stats} reportTimezone={dashboard.reportTimezone} /> : activeView === 'breaches' ? <SlaBreachesView mailboxes={dashboard.mailboxes} emails={emails} history={history} now={now} onAcknowledge={acknowledge} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} /> : activeView === 'alerts' ? <AlertsView alerts={alerts} mailboxes={dashboard.mailboxes} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} initialSection={connectorSection} /> : dashboard.permissions?.aggregateOnly ? <>
+          {loading && !dashboard ? <div className="loading-panel"><span className="loading-spinner" /> Loading mailbox data from the Python API…</div> : !dashboard ? <div className="loading-panel loading-error"><b>No monitor data available</b><span>Start the Python API and retry. The dashboard will not substitute mock data.</span></div> : activeView === 'account' ? <AccountSettingsView account={account} directMode={isDirectSession} onSignOut={onSignOut} /> : activeView === 'history' ? <AuditHistoryView history={history} onReopen={reopen} onReadEmail={(item) => setReaderEmail({ ...item, readOnly: true })} mailboxPermissions={mailboxPermissions} canExport={Boolean(dashboard.permissions?.canExport)} /> : activeView === 'reports' ? <ReportsView mailboxes={dashboard.mailboxes} history={history} alerts={alerts} stats={stats} reportTimezone={dashboard.reportTimezone} /> : activeView === 'breaches' ? <SlaBreachesView mailboxes={dashboard.mailboxes} emails={emails} history={history} now={now} onAcknowledge={acknowledge} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} /> : activeView === 'alerts' ? <AlertsView alerts={alerts} mailboxes={dashboard.mailboxes} /> : activeView === 'missed_alerts' ? <MissedAlertsView missedAlerts={missedAlerts} mailboxes={dashboard.mailboxes} onAcknowledge={acknowledge} onReadEmail={setReaderEmail} acknowledgingIds={acknowledgingIds} permissions={mailboxPermissions} /> : activeView === 'settings' ? <SettingsView dashboard={dashboard} directMode={isDirectSession} /> : activeView === 'connector' ? <MailboxConnectorView dashboard={dashboard} initialSection={connectorSection} /> : dashboard.permissions?.aggregateOnly ? <>
             <div className="page-intro"><div><span className="eyebrow">MANAGEMENT VIEW</span><h1>Mailbox overview</h1><p>Aggregate status only. Message details and actions are not available to this account.</p></div></div><KpiStrip stats={stats} onSelectKpi={handleSelectKpi} />
           </> : !dashboard.permissions?.canViewMail ? <>
             <div className="page-intro">

@@ -140,6 +140,10 @@ class ConnectorMailboxRequest(BaseModel):
     supervisorAlertMinutes: int = Field(default=10, ge=1, le=1440)
     repeatMinutes: int = Field(default=5, ge=1, le=1440)
     includeSubfolders: bool = False
+    firstLevelSupervisorEmail: str = Field(default="", max_length=254)
+    higherLevelSupervisorEmail: str = Field(default="", max_length=254)
+    alertChannel: Literal["mail", "teams", "both"] = "mail"
+    teamsWebhookUrl: str = Field(default="", max_length=1000)
     assignedGrants: list[MailboxAssignmentItem] = Field(default_factory=list)
 
 
@@ -151,7 +155,25 @@ class ConnectorMailboxUpdateRequest(BaseModel):
     supervisorAlertMinutes: int | None = Field(default=None, ge=1, le=1440)
     repeatMinutes: int | None = Field(default=None, ge=1, le=1440)
     includeSubfolders: bool | None = None
+    firstLevelSupervisorEmail: str | None = Field(default=None, max_length=254)
+    higherLevelSupervisorEmail: str | None = Field(default=None, max_length=254)
+    alertChannel: Literal["mail", "teams", "both"] | None = None
+    teamsWebhookUrl: str | None = Field(default=None, max_length=1000)
     assignedGrants: list[MailboxAssignmentItem] | None = None
+
+
+class SmtpSettingsRequest(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=587, ge=1, le=65535)
+    username: str = Field(default="", max_length=254)
+    password: str | None = Field(default=None, max_length=1024)
+    fromEmail: str = Field(min_length=3, max_length=254)
+    useTls: bool = True
+    teamsWebhookUrl: str = Field(default="", max_length=1000)
+
+
+class SmtpTestRequest(BaseModel):
+    toEmail: str = Field(min_length=3, max_length=254)
 
 
 class MailboxGrantCreateRequest(BaseModel):

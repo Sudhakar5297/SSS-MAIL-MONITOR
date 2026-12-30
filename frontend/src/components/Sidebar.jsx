@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   BarChart3,
+  BellOff,
   BellRing,
   Cable,
   ChevronDown,
@@ -15,7 +16,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 
-export default function Sidebar({ activeView, onNavigate, permissions = {} }) {
+export default function Sidebar({ activeView, onNavigate, permissions = {}, missedAlertsCount = 0 }) {
   const [slaOpen, setSlaOpen] = useState(true)
   const hasAppSettings = Boolean(permissions.canViewSettings || permissions.canManageAccess)
 
@@ -66,7 +67,7 @@ export default function Sidebar({ activeView, onNavigate, permissions = {} }) {
             <div className="sidebar-group">
               <button
                 type="button"
-                className={`nav-item sidebar-group-toggle ${activeView === 'breaches' || activeView === 'alerts' ? 'group-active' : ''}`}
+                className={`nav-item sidebar-group-toggle ${activeView === 'breaches' || activeView === 'alerts' || activeView === 'missed_alerts' ? 'group-active' : ''}`}
                 aria-expanded={slaOpen}
                 onClick={() => setSlaOpen((open) => !open)}
               >
@@ -86,6 +87,15 @@ export default function Sidebar({ activeView, onNavigate, permissions = {} }) {
                     <button type="button" className={`nav-item nav-subitem ${activeView === 'alerts' ? 'active' : ''}`} aria-current={activeView === 'alerts' ? 'page' : undefined} onClick={() => onNavigate('alerts')}>
                       <BellRing size={15} strokeWidth={1.9} />
                       <span>Alerts</span>
+                    </button>
+                  )}
+                  {canSee.alerts && (
+                    <button type="button" className={`nav-item nav-subitem ${activeView === 'missed_alerts' ? 'active' : ''}`} aria-current={activeView === 'missed_alerts' ? 'page' : undefined} onClick={() => onNavigate('missed_alerts')}>
+                      <BellOff size={15} strokeWidth={1.9} />
+                      <span style={{ flex: 1, textAlign: 'left' }}>Missed Alerts</span>
+                      {missedAlertsCount > 0 && (
+                        <span className="sidebar-missed-badge">{missedAlertsCount > 99 ? '99+' : missedAlertsCount}</span>
+                      )}
                     </button>
                   )}
                 </div>

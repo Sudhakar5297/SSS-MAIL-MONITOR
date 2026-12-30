@@ -79,7 +79,10 @@ from .schemas import (
     RoleCreateRequest,
     RolePermissionRequest,
     RoleUpdateRequest,
+    SmtpSettingsRequest,
+    SmtpTestRequest,
 )
+from .alerts_engine import SmtpSettings, send_smtp_email
 from .graph_sync import GraphClient, GraphSettings, GraphSyncError, discover_subfolder_cursors, reconcile_mailbox_deliveries, run_worker, sync_folder
 from .workflow import WorkflowError, acknowledge_delivery, reopen_delivery
 
@@ -209,6 +212,15 @@ async def lifespan(_app: FastAPI):
                 "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS claimed_by_id VARCHAR(200)",
                 "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS claimed_by_name VARCHAR(200)",
                 "ALTER TABLE IF EXISTS mail_monitor.deliveries ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS first_level_supervisor_email VARCHAR(254)",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS higher_level_supervisor_email VARCHAR(254)",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS alert_channel VARCHAR(24) NOT NULL DEFAULT 'mail'",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS teams_webhook_url VARCHAR(1000)",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS supervisor_alert_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE IF EXISTS mail_monitor.mailboxes ADD COLUMN IF NOT EXISTS last_mailbox_escalation_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE IF EXISTS mail_monitor.alert_schedules ADD COLUMN IF NOT EXISTS escalation_level INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE IF EXISTS mail_monitor.alert_schedules ADD COLUMN IF NOT EXISTS recipient VARCHAR(500)",
+                "ALTER TABLE IF EXISTS mail_monitor.alert_schedules ADD COLUMN IF NOT EXISTS channel VARCHAR(24) NOT NULL DEFAULT 'mail'",
             ):
                 conn.execute(text(ddl))
     if auto_start_worker and engine.dialect.name == "postgresql":
@@ -284,14 +296,15 @@ def _mailbox_data(
     ).astimezone(timezone.utc)
     day_end = day_start + timedelta(days=1)
     pending_cutoff = now - timedelta(minutes=10)
+    overdue_cutoff = now - timedelta(minutes=20)
 
     counts = session.execute(
         select(
             func.count(
-                case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.due_at > now), 1))
+                case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.received_at > overdue_cutoff), 1))
             ).label("pending_count"),
             func.count(
-                case((and_(Delivery.status == "pending", Delivery.due_at <= now), 1))
+                case((and_(Delivery.status == "pending", Delivery.received_at <= overdue_cutoff), 1))
             ).label("overdue_count"),
             func.min(
                 case((Delivery.status == "pending", Delivery.received_at))
@@ -343,10 +356,11 @@ def _delivery_data(delivery: Delivery, mailbox: Mailbox, now: datetime) -> dict:
         else delivery.acknowledged_at
     )
     pending_cutoff = now - timedelta(minutes=10)
-    is_pending_state = delivery.status == "pending" and received_at <= pending_cutoff and due_at > now
-    is_overdue = delivery.status == "pending" and due_at <= now
+    overdue_cutoff = now - timedelta(minutes=20)
+    is_pending_state = delivery.status == "pending" and received_at <= pending_cutoff and received_at > overdue_cutoff
+    is_overdue = delivery.status == "pending" and received_at <= overdue_cutoff
     breached = (
-        acknowledged_at >= due_at
+        acknowledged_at >= (received_at + timedelta(minutes=20))
         if delivery.status == "acknowledged" and acknowledged_at is not None
         else is_overdue
     )
@@ -971,6 +985,11 @@ def connector_status(
             "acknowledgementMinutes": max(1, mb.ack_sla_seconds // 60),
             "supervisorAlertMinutes": max(1, mb.supervisor_alert_seconds // 60),
             "repeatMinutes": max(1, mb.alert_repeat_seconds // 60),
+            "firstLevelSupervisorEmail": mb.first_level_supervisor_email or "",
+            "higherLevelSupervisorEmail": mb.higher_level_supervisor_email or "",
+            "alertChannel": mb.alert_channel or "mail",
+            "teamsWebhookUrl": mb.teams_webhook_url or "",
+            "supervisorAlertCount": int(mb.supervisor_alert_count or 0),
             "assignedGrants": grants_by_mailbox.get(mb.id, []),
             "lastSuccessfulSyncAt": _iso(last_sync),
             "lastError": last_err,
@@ -1008,6 +1027,69 @@ def configure_connector_credentials(
         "GRAPH_POLL_INTERVAL_SECONDS": str(body.pollIntervalSeconds),
     })
     return {"configured": True, "tenantId": body.tenantId, "clientId": body.clientId}
+
+
+@app.get("/api/v1/connectors/smtp")
+def get_smtp_settings(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.view")
+    values = _worker_environment()
+    port_raw = values.get("SMTP_PORT", "587").strip()
+    return {
+        "configured": bool(values.get("SMTP_HOST", "").strip() and values.get("SMTP_FROM_EMAIL", "").strip()),
+        "host": values.get("SMTP_HOST", ""),
+        "port": int(port_raw) if port_raw.isdigit() else 587,
+        "username": values.get("SMTP_USERNAME", ""),
+        "hasPassword": bool(values.get("SMTP_PASSWORD", "")),
+        "fromEmail": values.get("SMTP_FROM_EMAIL", ""),
+        "useTls": values.get("SMTP_USE_TLS", "true").strip().lower() not in {"0", "false", "no"},
+        "teamsWebhookUrl": values.get("TEAMS_WEBHOOK_URL", ""),
+    }
+
+
+@app.put("/api/v1/connectors/smtp")
+def save_smtp_settings(
+    body: SmtpSettingsRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    updates = {
+        "SMTP_HOST": body.host.strip(),
+        "SMTP_PORT": str(body.port),
+        "SMTP_USERNAME": body.username.strip(),
+        "SMTP_FROM_EMAIL": body.fromEmail.strip(),
+        "SMTP_USE_TLS": "true" if body.useTls else "false",
+        "TEAMS_WEBHOOK_URL": body.teamsWebhookUrl.strip(),
+    }
+    if body.password is not None and body.password != "":
+        updates["SMTP_PASSWORD"] = body.password
+    _write_worker_environment(updates)
+    return {"configured": True, "host": updates["SMTP_HOST"], "fromEmail": updates["SMTP_FROM_EMAIL"]}
+
+
+@app.post("/api/v1/connectors/smtp/test")
+def test_smtp_settings(
+    body: SmtpTestRequest,
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+):
+    _require_application_permission(session, user, "connector.configure")
+    settings = SmtpSettings.from_env()
+    if settings is None:
+        raise WorkflowError(422, "smtp_not_configured", "Save SMTP host and From email before testing.")
+    try:
+        send_smtp_email(
+            settings,
+            body.toEmail.strip(),
+            "SYSNET ONE Mail Monitor — SMTP Test Alert",
+            "This is a test alert from SYSNET ONE Mail Monitoring Centre confirming SMTP delivery works.",
+        )
+    except Exception as error:
+        raise WorkflowError(502, "smtp_test_failed", f"SMTP test failed: {error}") from error
+    return {"sent": True, "toEmail": body.toEmail.strip()}
 
 
 @app.post("/api/v1/connectors/test")
@@ -1153,6 +1235,10 @@ def configure_connector_mailbox(
             existing.ack_sla_seconds = body.acknowledgementMinutes * 60
             existing.supervisor_alert_seconds = body.supervisorAlertMinutes * 60
             existing.alert_repeat_seconds = body.repeatMinutes * 60
+            existing.first_level_supervisor_email = body.firstLevelSupervisorEmail.strip() or None
+            existing.higher_level_supervisor_email = body.higherLevelSupervisorEmail.strip() or None
+            existing.alert_channel = body.alertChannel
+            existing.teams_webhook_url = body.teamsWebhookUrl.strip() or None
         elif not existing.enabled:
             raise WorkflowError(409, "mailbox_disabled", "Enable this mailbox before configuring Graph sync.")
         existing_cursor = session.scalar(
@@ -1188,6 +1274,10 @@ def configure_connector_mailbox(
             ack_sla_seconds=body.acknowledgementMinutes * 60,
             supervisor_alert_seconds=body.supervisorAlertMinutes * 60,
             alert_repeat_seconds=body.repeatMinutes * 60,
+            first_level_supervisor_email=body.firstLevelSupervisorEmail.strip() or None,
+            higher_level_supervisor_email=body.higherLevelSupervisorEmail.strip() or None,
+            alert_channel=body.alertChannel,
+            teams_webhook_url=body.teamsWebhookUrl.strip() or None,
         )
         session.add(mailbox)
     if reused_cursor is not None:
@@ -1271,6 +1361,14 @@ def update_connector_mailbox(
         mailbox.supervisor_alert_seconds = body.supervisorAlertMinutes * 60
     if body.repeatMinutes is not None:
         mailbox.alert_repeat_seconds = body.repeatMinutes * 60
+    if body.firstLevelSupervisorEmail is not None:
+        mailbox.first_level_supervisor_email = body.firstLevelSupervisorEmail.strip() or None
+    if body.higherLevelSupervisorEmail is not None:
+        mailbox.higher_level_supervisor_email = body.higherLevelSupervisorEmail.strip() or None
+    if body.alertChannel is not None:
+        mailbox.alert_channel = body.alertChannel
+    if body.teamsWebhookUrl is not None:
+        mailbox.teams_webhook_url = body.teamsWebhookUrl.strip() or None
     if body.includeSubfolders is not None:
         mb_cursors = session.scalars(
             select(GraphSyncCursor).where(GraphSyncCursor.mailbox_id == mailbox_id)
@@ -2105,13 +2203,14 @@ def dashboard(
 
     if scoped_mailbox_ids:
         pending_cutoff = now - timedelta(minutes=10)
+        overdue_cutoff = now - timedelta(minutes=20)
         agg = session.execute(
             select(
                 func.count(
-                    case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.due_at > now), 1))
+                    case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.received_at > overdue_cutoff), 1))
                 ).label("pending_count"),
                 func.count(
-                    case((and_(Delivery.status == "pending", Delivery.due_at <= now), 1))
+                    case((and_(Delivery.status == "pending", Delivery.received_at <= overdue_cutoff), 1))
                 ).label("overdue_count"),
                 func.count(
                     case((
@@ -2124,7 +2223,7 @@ def dashboard(
                     ))
                 ).label("received_today"),
                 func.count(
-                    func.distinct(case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.due_at > now), Delivery.mailbox_id)))
+                    func.distinct(case((and_(Delivery.status == "pending", Delivery.received_at <= pending_cutoff, Delivery.received_at > overdue_cutoff), Delivery.mailbox_id)))
                 ).label("mailboxes_pending_count"),
             ).where(Delivery.mailbox_id.in_(scoped_mailbox_ids), Delivery.deleted_at.is_(None))
         ).one()
@@ -2178,6 +2277,7 @@ def dashboard(
         "pendingCount": pending_count,
         "overdueCount": overdue_count,
         "mailboxesPendingCount": mailboxes_pending_count,
+        "missedAlertsCount": len(_missed_alerts_rows(session, scoped_mailbox_ids, now, limit=500)),
         "mailboxes": mailbox_data,
     }
 
@@ -2955,5 +3055,91 @@ def list_alerts(
             "fixSeconds": fix_seconds,
         })
     return {"items": items, "serverTime": _iso(now)}
+
+
+def _missed_alerts_rows(
+    session: Session,
+    scoped_ids: set[str],
+    now: datetime,
+    limit: int = 200,
+) -> list[dict]:
+    if not scoped_ids:
+        return []
+    schedules = session.scalars(
+        select(AlertSchedule)
+        .options(joinedload(AlertSchedule.delivery).joinedload(Delivery.mailbox))
+        .join(AlertSchedule.delivery)
+        .where(
+            Delivery.mailbox_id.in_(scoped_ids),
+            Delivery.deleted_at.is_(None),
+            AlertSchedule.dispatched_at.is_not(None),
+        )
+        .order_by(AlertSchedule.dispatched_at.desc(), AlertSchedule.id.desc())
+        .limit(limit)
+    ).unique().all()
+
+    missed_cutoff = timedelta(minutes=5)
+    items: list[dict] = []
+    for schedule in schedules:
+        delivery = schedule.delivery
+        mailbox = delivery.mailbox
+        alert_sent_at = schedule.dispatched_at
+        if alert_sent_at is None:
+            continue
+        if alert_sent_at.tzinfo is None:
+            alert_sent_at = alert_sent_at.replace(tzinfo=timezone.utc)
+        ack_at = delivery.acknowledged_at
+        if ack_at is not None and ack_at.tzinfo is None:
+            ack_at = ack_at.replace(tzinfo=timezone.utc)
+
+        deadline = alert_sent_at + missed_cutoff
+        is_missed = (ack_at is None and now >= deadline) or (ack_at is not None and ack_at > deadline)
+        if not is_missed:
+            continue
+
+        end_ts = ack_at or now
+        response_delay_sec = max(0, int((end_ts - alert_sent_at).total_seconds()))
+        items.append({
+            "id": schedule.id,
+            "deliveryId": delivery.id,
+            "mailboxId": mailbox.id,
+            "mailboxName": mailbox.name,
+            "mailboxEmail": mailbox.email,
+            "subject": delivery.subject,
+            "senderName": delivery.sender_name,
+            "senderAddress": delivery.sender_address,
+            "supervisorEmail": schedule.recipient or mailbox.first_level_supervisor_email or "",
+            "higherSupervisorEmail": mailbox.higher_level_supervisor_email or "",
+            "channel": schedule.channel or mailbox.alert_channel or "mail",
+            "escalationLevel": schedule.escalation_level,
+            "attempts": schedule.attempts,
+            "alertSentAt": _iso(alert_sent_at),
+            "missedAt": _iso(deadline),
+            "acknowledgedAt": _iso(ack_at),
+            "acknowledgedBy": delivery.acknowledged_by,
+            "deliveryStatus": delivery.status,
+            "responseDelaySeconds": response_delay_sec,
+            "version": delivery.version,
+        })
+    return items
+
+
+@app.get("/api/v1/alerts/missed")
+def list_missed_alerts(
+    session: Annotated[Session, Depends(get_db)],
+    user: Annotated[dict, Depends(get_current_user)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+):
+    scope = resolve_effective_mailbox_access(session, user)
+    scoped_ids = scope.view_ids | scope.aggregate_mailbox_ids
+    now = utc_now()
+    items = _missed_alerts_rows(session, scoped_ids, now, limit=limit)
+    active_missed = sum(1 for item in items if item["deliveryStatus"] == "pending")
+    return {
+        "items": items,
+        "missedCount": len(items),
+        "activeMissedCount": active_missed,
+        "serverTime": _iso(now),
+    }
 
 

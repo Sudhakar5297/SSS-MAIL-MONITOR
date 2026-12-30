@@ -50,21 +50,40 @@ export default function SignInScreen({
     <main className="auth-hero-screen">
       <div className="auth-hero-container">
         <section className="auth-hero-copy">
+          <div className="auth-brand-banner">
+            <img src="/sysnet-logo.png" alt="SYSNET ONE" />
+            <div>
+              <strong>SYSNET ONE</strong>
+              <span>Mail Monitoring Centre</span>
+            </div>
+          </div>
           <span className="auth-status-pill">
-            <i /> All systems operational
+            <i /> Live SLA &amp; Escalation Operations
           </span>
           <h1>
-            Sysnet
-            <span>Mail Monitor</span>
+            Enterprise Mail
+            <span>SLA Control</span>
           </h1>
           <p>
-            Comprehensive mail SLA operations. Monitor shared mailboxes, track explicit acknowledgements, and maintain immutable audit accountability 24/7.
+            Monitor shared Microsoft 365 mailboxes in real time, enforce 10–20 minute acknowledgement SLAs, and automate multi-level supervisor escalations via Mail &amp; Teams.
           </p>
-          <div className="auth-feature-pills">
-            <span><Mail size={15} /> Mailbox Monitoring</span>
-            <span><Clock3 size={15} /> SLA Tracking</span>
-            <span><Activity size={15} /> Audit &amp; Escalation</span>
-            <span><ShieldCheck size={15} /> Entra SSO &amp; MFA</span>
+          <div className="auth-feature-grid">
+            <div className="auth-feature-item">
+              <Mail size={16} />
+              <div><b>Graph &amp; Subfolder Sync</b><small>Live delta ingestion &amp; reply</small></div>
+            </div>
+            <div className="auth-feature-item">
+              <Clock3 size={16} />
+              <div><b>Multi-Tier Escalations</b><small>5-min repeats &amp; L2 alerts</small></div>
+            </div>
+            <div className="auth-feature-item">
+              <Activity size={16} />
+              <div><b>Immutable Audit Trail</b><small>Full operator accountability</small></div>
+            </div>
+            <div className="auth-feature-item">
+              <ShieldCheck size={16} />
+              <div><b>Entra SSO &amp; MFA</b><small>Role-scoped mailbox access</small></div>
+            </div>
           </div>
         </section>
 

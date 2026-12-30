@@ -39,21 +39,40 @@ export default function ForgotPasswordScreen({ directMode = false, localMode = f
     <main className="auth-hero-screen">
       <div className="auth-hero-container">
         <section className="auth-hero-copy">
+          <div className="auth-brand-banner">
+            <img src="/sysnet-logo.png" alt="SYSNET ONE" />
+            <div>
+              <strong>SYSNET ONE</strong>
+              <span>Mail Monitoring Centre</span>
+            </div>
+          </div>
           <span className="auth-status-pill">
-            <i /> Account Recovery
+            <i /> Secure Account Recovery
           </span>
           <h1>
-            Regain secure
-            <span>Access</span>
+            Regain Secure
+            <span>Operator Access</span>
           </h1>
           <p>
-            Recover access using your organization email (Microsoft Entra ID) or request an administrator reset for a direct username account.
+            Recover access using Microsoft Entra ID Self-Service Password Reset or request an administrator reset for a direct Mail Monitoring Centre account.
           </p>
-          <div className="auth-feature-pills">
-            <span><Mail size={15} /> Mailbox Monitoring</span>
-            <span><Clock3 size={15} /> SLA Tracking</span>
-            <span><Activity size={15} /> Audit &amp; Escalation</span>
-            <span><ShieldCheck size={15} /> Entra SSO &amp; MFA</span>
+          <div className="auth-feature-grid">
+            <div className="auth-feature-item">
+              <Mail size={16} />
+              <div><b>Entra ID Recovery</b><small>Direct Microsoft reset portal</small></div>
+            </div>
+            <div className="auth-feature-item">
+              <Clock3 size={16} />
+              <div><b>Zero Downtime</b><small>Resume SLA monitoring fast</small></div>
+            </div>
+            <div className="auth-feature-item">
+              <Activity size={16} />
+              <div><b>Audited Security</b><small>Protected credential flow</small></div>
+            </div>
+            <div className="auth-feature-item">
+              <ShieldCheck size={16} />
+              <div><b>MFA Protected</b><small>Verified identity enforcement</small></div>
+            </div>
           </div>
         </section>
 

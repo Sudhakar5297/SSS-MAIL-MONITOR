@@ -110,6 +110,21 @@ export async function downloadDeliveryAttachment(deliveryId, attachmentId, filen
 }
 export const getHistory = () => request('/api/v1/history')
 export const getAlerts = () => request('/api/v1/alerts')
+export const getMissedAlerts = () => request('/api/v1/alerts/missed')
+
+export const getSmtpSettings = () => request('/api/v1/connectors/smtp')
+
+export const saveSmtpSettings = (settings) =>
+  request('/api/v1/connectors/smtp', {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  })
+
+export const testSmtpSettings = (toEmail) =>
+  request('/api/v1/connectors/smtp/test', {
+    method: 'POST',
+    body: JSON.stringify({ toEmail }),
+  })
 
 export const getApplicationSettings = () => request('/api/v1/settings')
 

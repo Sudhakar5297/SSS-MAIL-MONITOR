@@ -34,8 +34,10 @@ export const waitText = (email, now) => {
   return `${Math.floor(min / 1440)} d`
 }
 
-export const isLate = (email, mailbox, now) =>
-  now >= (email.dueAt ? Date.parse(email.dueAt) : Date.parse(email.receivedAt) + (mailbox?.ackSlaSeconds ?? 1200) * 1000)
+export const isLate = (email, _mailbox, now) => {
+  const received = Date.parse(email.receivedAt)
+  return now >= received + 1_200_000
+}
 
 export const isPendingWindow = (email, mailbox, now) => {
   if (email.status !== 'pending') return false

@@ -1,4 +1,5 @@
 import {
+  BellRing,
   Check,
   CheckCircle2,
   CircleDashed,
@@ -11,6 +12,7 @@ import {
   PlugZap,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Timer,
   Trash2,
@@ -26,9 +28,12 @@ import {
   deleteConnectorMailbox,
   getConnectorStatus,
   getRbacCatalog,
+  getSmtpSettings,
   restoreConnectorMailbox,
+  saveSmtpSettings,
   syncConnectorMailbox,
   testConnector,
+  testSmtpSettings,
   updateConnectorMailbox,
 } from '../api/mailMonitor.js'
 
@@ -50,6 +55,22 @@ const initialMailbox = {
   supervisorAlertMinutes: 10,
   repeatMinutes: 5,
   includeSubfolders: true,
+  firstLevelSupervisorEmail: '',
+  higherLevelSupervisorEmail: '',
+  alertChannel: 'mail',
+  teamsWebhookUrl: '',
+}
+
+const initialSmtp = {
+  host: '',
+  port: 587,
+  username: '',
+  password: '',
+  hasPassword: false,
+  fromEmail: '',
+  useTls: true,
+  teamsWebhookUrl: '',
+  configured: false,
 }
 
 function MailboxUserAssignmentPicker({
@@ -146,6 +167,9 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
   const [selectedPrincipalIds, setSelectedPrincipalIds] = useState([])
   const [showDeleted, setShowDeleted] = useState(false)
   const [credentials, setCredentials] = useState(initialCredentials)
+  const [smtp, setSmtp] = useState(initialSmtp)
+  const [smtpTestEmail, setSmtpTestEmail] = useState('')
+  const [smtpNotice, setSmtpNotice] = useState('')
   const [mailbox, setMailbox] = useState(initialMailbox)
   const [editingId, setEditingId] = useState('')
   const [editDraft, setEditDraft] = useState(null)
@@ -176,14 +200,20 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
 
   useEffect(() => {
     let active = true
-    const requests = [getConnectorStatus({ includeDeleted: showDeleted })]
+    const requests = [
+      getConnectorStatus({ includeDeleted: showDeleted }),
+      getSmtpSettings().catch(() => null),
+    ]
     if (dashboard.permissions?.canManageAccess) {
       requests.push(getRbacCatalog().catch(() => null))
     }
     Promise.all(requests)
-      .then(([response, catalog]) => {
+      .then(([response, smtpRes, catalog]) => {
         if (!active) return
         setStatus(response)
+        if (smtpRes) {
+          setSmtp((current) => ({ ...current, ...smtpRes, password: '' }))
+        }
         if (catalog) setRbacCatalog(catalog)
         setCredentials((current) => ({
           ...current,
@@ -221,6 +251,45 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
       await load()
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to save Graph credentials.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSaveSmtp = async () => {
+    setBusy(true)
+    setError('')
+    setSmtpNotice('')
+    try {
+      await saveSmtpSettings({
+        host: smtp.host,
+        port: Number(smtp.port) || 587,
+        username: smtp.username,
+        password: smtp.password || undefined,
+        fromEmail: smtp.fromEmail,
+        useTls: smtp.useTls,
+        teamsWebhookUrl: smtp.teamsWebhookUrl,
+      })
+      const refreshed = await getSmtpSettings()
+      setSmtp((current) => ({ ...current, ...refreshed, password: '' }))
+      setSmtpNotice('SMTP & Teams alert configuration saved.')
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to save SMTP settings.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleTestSmtp = async () => {
+    if (!smtpTestEmail.trim()) return
+    setBusy(true)
+    setError('')
+    setSmtpNotice('')
+    try {
+      await testSmtpSettings(smtpTestEmail.trim())
+      setSmtpNotice(`Test alert email sent to ${smtpTestEmail.trim()}.`)
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'SMTP test failed.')
     } finally {
       setBusy(false)
     }
@@ -293,6 +362,10 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
       supervisorAlertMinutes: item.supervisorAlertMinutes ?? 10,
       repeatMinutes: item.repeatMinutes ?? 5,
       includeSubfolders: Boolean(item.includeSubfolders),
+      firstLevelSupervisorEmail: item.firstLevelSupervisorEmail ?? '',
+      higherLevelSupervisorEmail: item.higherLevelSupervisorEmail ?? '',
+      alertChannel: item.alertChannel ?? 'mail',
+      teamsWebhookUrl: item.teamsWebhookUrl ?? '',
       assignedPrincipalIds: assigned.map((g) => g.principalRowId),
     })
   }
@@ -308,6 +381,10 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
         supervisorAlertMinutes: editDraft.supervisorAlertMinutes,
         repeatMinutes: editDraft.repeatMinutes,
         includeSubfolders: editDraft.includeSubfolders,
+        firstLevelSupervisorEmail: editDraft.firstLevelSupervisorEmail ?? '',
+        higherLevelSupervisorEmail: editDraft.higherLevelSupervisorEmail ?? '',
+        alertChannel: editDraft.alertChannel ?? 'mail',
+        teamsWebhookUrl: editDraft.teamsWebhookUrl ?? '',
         assignedGrants: (editDraft.assignedPrincipalIds ?? []).map((principalRowId) => ({
           principalRowId,
           role: 'engineer',
@@ -382,6 +459,9 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
       <button type="button" className={section === 'setup' ? 'active' : ''} onClick={() => setSection('setup')}>
         <CloudCog size={15} /> Setup &amp; Credentials
       </button>
+      <button type="button" className={section === 'smtp' ? 'active' : ''} onClick={() => setSection('smtp')}>
+        <BellRing size={15} /> Mail SMTP &amp; Teams Alerts
+      </button>
       <button type="button" className={section === 'connected' ? 'active' : ''} onClick={() => setSection('connected')}>
         <Mail size={15} /> Connected Mailboxes ({activeMailboxes.length})
       </button>
@@ -413,7 +493,7 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
           </section>
 
           <section className="panel connector-config-card">
-            <div className="panel-heading"><div><h2><Mail size={18} /> Mailbox and folder</h2><p>Configure the exact Microsoft 365 source and bounded initial sync.</p></div></div>
+            <div className="panel-heading"><div><h2><Mail size={18} /> Mailbox and folder</h2><p>Configure the exact Microsoft 365 source, supervisor escalation path, and alert channel.</p></div></div>
             <div className="connector-form-grid">
               <label>Mailbox display name<input required value={mailbox.name} onChange={(event) => changeMailbox('name', event.target.value)} placeholder="Helpdesk Singapore" /></label>
               <label>Mailbox email<input required type="email" value={mailbox.email} onChange={(event) => changeMailbox('email', event.target.value)} placeholder="helpdesk@example.com" /></label>
@@ -423,7 +503,21 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
               <label>Initial sync timestamp<input required type="datetime-local" value={mailbox.initialSyncFrom} onChange={(event) => changeMailbox('initialSyncFrom', event.target.value)} /><small>UTC timestamp; Graph delta is bounded to this value.</small></label>
               <label>Acknowledgement threshold<input required type="number" min="1" max="1440" value={mailbox.acknowledgementMinutes} onChange={(event) => changeMailbox('acknowledgementMinutes', Number(event.target.value))} /><small>Minutes</small></label>
               <label>Supervisor alert<input required type="number" min="1" max="1440" value={mailbox.supervisorAlertMinutes} onChange={(event) => changeMailbox('supervisorAlertMinutes', Number(event.target.value))} /><small>Minutes</small></label>
-              <label>Repeat interval<input required type="number" min="1" max="1440" value={mailbox.repeatMinutes} onChange={(event) => changeMailbox('repeatMinutes', Number(event.target.value))} /><small>Minutes</small></label>
+              <label>Repeat interval<input required type="number" min="1" max="1440" value={mailbox.repeatMinutes} onChange={(event) => changeMailbox('repeatMinutes', Number(event.target.value))} /><small>Minutes (3 repeats escalate)</small></label>
+              <label>Alert delivery channel
+                <select value={mailbox.alertChannel} onChange={(event) => changeMailbox('alertChannel', event.target.value)}>
+                  <option value="mail">Mail (SMTP)</option>
+                  <option value="teams">Microsoft Teams</option>
+                  <option value="both">Mail + Microsoft Teams</option>
+                </select>
+              </label>
+              <label>First-level supervisor email<input type="email" value={mailbox.firstLevelSupervisorEmail} onChange={(event) => changeMailbox('firstLevelSupervisorEmail', event.target.value)} placeholder="supervisor.l1@sysnetsystem.in" /></label>
+              <label>Next higher-level supervisor email<input type="email" value={mailbox.higherLevelSupervisorEmail} onChange={(event) => changeMailbox('higherLevelSupervisorEmail', event.target.value)} placeholder="manager.l2@sysnetsystem.in" /></label>
+              {mailbox.alertChannel !== 'mail' && (
+                <label style={{ gridColumn: '1 / -1' }}>Teams webhook URL (optional override)
+                  <input value={mailbox.teamsWebhookUrl} onChange={(event) => changeMailbox('teamsWebhookUrl', event.target.value)} placeholder="Leave blank to use default Teams webhook from SMTP & Teams card" />
+                </label>
+              )}
               <label style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginTop: 4 }}>
                 <input type="checkbox" style={{ width: 16, height: 16 }} checked={mailbox.includeSubfolders} onChange={(event) => changeMailbox('includeSubfolders', event.target.checked)} />
                 <span>Include all subfolders under this folder (automatically discovers &amp; syncs nested folders)</span>
@@ -447,23 +541,143 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
       </>
     )}
 
-    {section === 'connected' && (
-      <>
-        <section className="panel connector-configured-list">
-          <div className="panel-heading">
-            <div><h2>Connected mailboxes</h2><p>Each source has a durable folder cursor, editable policy thresholds, and soft-delete protection.</p></div>
-            {status?.isAdminOrSuper && (
-              <button type="button" className={`rbac-pill-btn ${showDeleted ? 'active' : ''}`} onClick={() => setShowDeleted((current) => !current)}>
-                {showDeleted ? 'Hide deleted' : 'Show deleted'}
-              </button>
-            )}
+    {section === 'smtp' && (
+      <section className="panel connector-config-card">
+        <div className="panel-heading">
+          <div>
+            <h2><BellRing size={18} /> Mail SMTP &amp; Microsoft Teams Alerts</h2>
+            <p>Configure outgoing SMTP for 5-minute overdue repeats, 3-repeat escalations, 10-alert mailbox escalations, and Teams webhooks.</p>
           </div>
-          <div className="connector-table">
-            <div className="connector-table-head"><span>Mailbox</span><span>Folder</span><span>Category</span><span>Health</span><span>Last sync</span><span>Control</span></div>
-            {(status?.mailboxes ?? []).map((item) => (
-              <div className={`connector-table-row ${item.deletedAt ? 'is-deleted' : ''}`} key={item.id}>
-                {editingId === item.id && editDraft ? (
-                  <div style={{ gridColumn: '1 / -1', display: 'grid', gap: 12 }}>
+          <span className={`connector-state ${smtp.configured ? 'ready' : 'pending'}`}><i /> {smtp.configured ? 'SMTP Ready' : 'Not configured'}</span>
+        </div>
+        <div className="connector-form-grid">
+          <label>SMTP Host<input value={smtp.host} onChange={(e) => setSmtp((c) => ({ ...c, host: e.target.value }))} placeholder="smtp.office365.com" /></label>
+          <label>SMTP Port<input type="number" min="1" max="65535" value={smtp.port} onChange={(e) => setSmtp((c) => ({ ...c, port: Number(e.target.value) }))} /></label>
+          <label>SMTP Username<input value={smtp.username} onChange={(e) => setSmtp((c) => ({ ...c, username: e.target.value }))} placeholder="alerts@sysnetsystem.in" /></label>
+          <label>SMTP Password<input type="password" value={smtp.password} onChange={(e) => setSmtp((c) => ({ ...c, password: e.target.value }))} placeholder={smtp.hasPassword ? 'Stored securely — enter to replace' : 'App password or SMTP secret'} /></label>
+          <label>From Email<input type="email" value={smtp.fromEmail} onChange={(e) => setSmtp((c) => ({ ...c, fromEmail: e.target.value }))} placeholder="mailmonitor@sysnetsystem.in" /></label>
+          <label>Default Teams Webhook URL<input value={smtp.teamsWebhookUrl} onChange={(e) => setSmtp((c) => ({ ...c, teamsWebhookUrl: e.target.value }))} placeholder="https://outlook.office.com/webhook/..." /></label>
+          <label style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" style={{ width: 16, height: 16 }} checked={Boolean(smtp.useTls)} onChange={(e) => setSmtp((c) => ({ ...c, useTls: e.target.checked }))} />
+            <span>Use STARTTLS encryption (recommended for port 587)</span>
+          </label>
+        </div>
+        <div className="connector-form-actions">
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="email"
+              value={smtpTestEmail}
+              onChange={(e) => setSmtpTestEmail(e.target.value)}
+              placeholder="Test recipient email…"
+              style={{ height: 34, padding: '0 10px', borderRadius: 8, border: '1px solid var(--line)', fontSize: 12.5 }}
+            />
+            <button type="button" className="secondary" disabled={busy || !smtp.configured || !smtpTestEmail.trim()} onClick={handleTestSmtp}>
+              <Send size={13} /> Test SMTP
+            </button>
+          </div>
+          <button type="button" disabled={busy || !smtp.host.trim() || !smtp.fromEmail.trim()} onClick={handleSaveSmtp}>Save SMTP settings</button>
+        </div>
+        {smtpNotice && <div className="connector-test-result"><CheckCircle2 size={16} /><span>{smtpNotice}</span></div>}
+      </section>
+    )}
+
+    {section === 'connected' && (
+      <section className="panel connector-configured-list">
+        <div className="panel-heading">
+          <div>
+            <h2>Connected mailboxes</h2>
+            <p>Manage monitored folders, SLA &amp; escalation thresholds, alert channels, and soft-delete recovery.</p>
+          </div>
+          {status?.isAdminOrSuper && (
+            <button type="button" className={`rbac-pill-btn ${showDeleted ? 'active' : ''}`} onClick={() => setShowDeleted((current) => !current)}>
+              {showDeleted ? 'Hide deleted' : 'Show deleted'}
+            </button>
+          )}
+        </div>
+
+        <div className="connector-mb-card-list">
+          {(status?.mailboxes ?? []).map((item) => {
+            const initials = item.name.split(/[\s_-]+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join('').toUpperCase() || 'MB'
+            const isHealthy = item.healthStatus === 'healthy' && !item.deletedAt
+            return (
+              <article className={`connector-mb-card ${item.deletedAt ? 'is-deleted' : ''}`} key={item.id}>
+                <div className="connector-mb-card-top">
+                  <div className="connector-mb-identity">
+                    <span className="mv-avatar">{initials}</span>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <b>{item.name}</b>
+                        <span className="mv-badge neutral">{item.category}</span>
+                        <span className={`connector-health ${isHealthy ? 'healthy' : 'pending'}`}>
+                          {item.deletedAt ? 'deleted' : item.healthStatus}
+                        </span>
+                      </div>
+                      <small>{item.email}{item.deletedAt ? ' · Soft deleted' : ''}</small>
+                    </div>
+                  </div>
+
+                  <div className="connector-actions">
+                    {item.deletedAt ? (
+                      <>
+                        <button type="button" className="connector-btn" disabled={busy} onClick={() => restoreMailbox(item)}><RotateCcw size={13} /> Restore</button>
+                        {status?.isAdminOrSuper && (
+                          confirmRemove?.id === item.id && confirmRemove.permanent ? (
+                            <>
+                              <button type="button" className="connector-btn confirm" disabled={busy} onClick={() => removeMailbox(item, true)}>Confirm permanent</button>
+                              <button type="button" className="connector-btn" disabled={busy} onClick={() => setConfirmRemove(null)}>Cancel</button>
+                            </>
+                          ) : (
+                            <button type="button" className="connector-btn danger" disabled={busy} onClick={() => setConfirmRemove({ id: item.id, permanent: true })}>
+                              <Trash2 size={13} /> Permanent delete
+                            </button>
+                          )
+                        )}
+                      </>
+                    ) : confirmRemove?.id === item.id ? (
+                      <>
+                        <button type="button" className="connector-btn confirm" disabled={busy} onClick={() => removeMailbox(item, false)}>Confirm delete</button>
+                        <button type="button" className="connector-btn" disabled={busy} onClick={() => setConfirmRemove(null)}>Cancel</button>
+                      </>
+                    ) : (
+                      <>
+                        <button type="button" className="connector-btn" disabled={busy} onClick={() => syncNow(item)} title="Sync & reconcile subfolders now"><RefreshCw size={13} /> Sync</button>
+                        <button type="button" className="connector-btn" disabled={busy} onClick={() => startEdit(item)}><Pencil size={13} /> Edit</button>
+                        <button type="button" className="connector-btn" disabled={busy} onClick={() => toggleMailboxEnabled(item)}>
+                          {item.enabled ? <><Pause size={13} /> Pause</> : <><Play size={13} /> Enable</>}
+                        </button>
+                        <button type="button" className="connector-btn danger" disabled={busy} onClick={() => setConfirmRemove({ id: item.id, permanent: false })}>
+                          <Trash2 size={13} /> Delete
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="connector-mb-meta-grid">
+                  <div>
+                    <span>FOLDER &amp; SCOPE</span>
+                    <b>{item.folderName}</b>
+                    <small>{item.folderId}{item.includeSubfolders ? ` · +${item.subfolderCount ?? 0} subfolders` : ''}</small>
+                  </div>
+                  <div>
+                    <span>SLA &amp; REPEAT</span>
+                    <b>20m SLA · {item.repeatMinutes ?? 5}m repeat</b>
+                    <small>Last sync: {item.lastSuccessfulSyncAt ? formatAppDateTime(item.lastSuccessfulSyncAt) : 'Not synced'}</small>
+                  </div>
+                  <div>
+                    <span>ALERT CHANNEL</span>
+                    <b>{(item.alertChannel || 'mail') === 'both' ? 'Mail + Teams' : (item.alertChannel || 'mail') === 'teams' ? 'Microsoft Teams' : 'Mail (SMTP)'}</b>
+                    <small>{item.supervisorAlertCount ?? 0} supervisor alerts sent</small>
+                  </div>
+                  <div>
+                    <span>SUPERVISOR ESCALATION</span>
+                    <b>L1: {item.firstLevelSupervisorEmail || 'Not set'}</b>
+                    <small>L2: {item.higherLevelSupervisorEmail || 'Not set'}</small>
+                  </div>
+                </div>
+
+                {editingId === item.id && editDraft && (
+                  <div className="connector-mb-edit-box">
                     <div className="inline-edit-row">
                       <input value={editDraft.name} maxLength={160} onChange={(event) => setEditDraft((current) => ({ ...current, name: event.target.value }))} placeholder="Display name" />
                       <select value={editDraft.category} onChange={(event) => setEditDraft((current) => ({ ...current, category: event.target.value }))}>
@@ -485,6 +699,24 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
                         <button type="button" className="connector-btn" disabled={busy} onClick={() => { setEditingId(''); setEditDraft(null) }}><X size={13} /> Cancel</button>
                       </div>
                     </div>
+                    <div className="connector-form-grid" style={{ background: '#ffffff', padding: 12, borderRadius: 10, border: '1px solid var(--line)' }}>
+                      <label>First-level supervisor email
+                        <input type="email" value={editDraft.firstLevelSupervisorEmail ?? ''} onChange={(e) => setEditDraft((c) => ({ ...c, firstLevelSupervisorEmail: e.target.value }))} placeholder="supervisor.l1@sysnetsystem.in" />
+                      </label>
+                      <label>Next higher-level supervisor email
+                        <input type="email" value={editDraft.higherLevelSupervisorEmail ?? ''} onChange={(e) => setEditDraft((c) => ({ ...c, higherLevelSupervisorEmail: e.target.value }))} placeholder="manager.l2@sysnetsystem.in" />
+                      </label>
+                      <label>Alert channel
+                        <select value={editDraft.alertChannel ?? 'mail'} onChange={(e) => setEditDraft((c) => ({ ...c, alertChannel: e.target.value }))}>
+                          <option value="mail">Mail (SMTP)</option>
+                          <option value="teams">Microsoft Teams</option>
+                          <option value="both">Mail + Microsoft Teams</option>
+                        </select>
+                      </label>
+                      <label>Teams webhook URL (optional)
+                        <input value={editDraft.teamsWebhookUrl ?? ''} onChange={(e) => setEditDraft((c) => ({ ...c, teamsWebhookUrl: e.target.value }))} placeholder="https://outlook.office.com/webhook/..." />
+                      </label>
+                    </div>
                     {rbacCatalog && (
                       <MailboxUserAssignmentPicker
                         rbacCatalog={rbacCatalog}
@@ -493,56 +725,13 @@ export default function MailboxConnectorView({ dashboard, initialSection = 'setu
                       />
                     )}
                   </div>
-                ) : (
-                  <>
-                    <span data-label="Mailbox"><b>{item.name}</b><small>{item.email}{item.deletedAt ? ' · Soft deleted' : ''}</small></span>
-                    <span data-label="Folder">{item.folderName}<small>{item.folderId}{item.includeSubfolders ? ` · +${item.subfolderCount ?? 0} subfolders` : ''}</small></span>
-                    <span data-label="Category">{item.category}</span>
-                    <span data-label="Health" className={`connector-health ${item.healthStatus === 'healthy' ? 'healthy' : 'pending'}`}>{item.deletedAt ? 'deleted' : item.healthStatus}</span>
-                    <span data-label="Last sync">{item.lastSuccessfulSyncAt ? formatAppDateTime(item.lastSuccessfulSyncAt) : 'Not synced'}</span>
-                    <span data-label="Control" className="connector-actions">
-                      {item.deletedAt ? (
-                        <>
-                          <button type="button" className="connector-btn" disabled={busy} onClick={() => restoreMailbox(item)}><RotateCcw size={13} /> Restore</button>
-                          {status?.isAdminOrSuper && (
-                            confirmRemove?.id === item.id && confirmRemove.permanent ? (
-                              <>
-                                <button type="button" className="connector-btn confirm" disabled={busy} onClick={() => removeMailbox(item, true)}>Confirm permanent</button>
-                                <button type="button" className="connector-btn" disabled={busy} onClick={() => setConfirmRemove(null)}>Cancel</button>
-                              </>
-                            ) : (
-                              <button type="button" className="connector-btn danger" disabled={busy} onClick={() => setConfirmRemove({ id: item.id, permanent: true })}>
-                                <Trash2 size={13} /> Permanent delete
-                              </button>
-                            )
-                          )}
-                        </>
-                      ) : confirmRemove?.id === item.id ? (
-                        <>
-                          <button type="button" className="connector-btn confirm" disabled={busy} onClick={() => removeMailbox(item, false)}>Confirm delete</button>
-                          <button type="button" className="connector-btn" disabled={busy} onClick={() => setConfirmRemove(null)}>Cancel</button>
-                        </>
-                      ) : (
-                        <>
-                          <button type="button" className="connector-btn" disabled={busy} onClick={() => syncNow(item)} title="Sync & reconcile subfolders now"><RefreshCw size={13} /> Sync</button>
-                          <button type="button" className="connector-btn" disabled={busy} onClick={() => startEdit(item)}><Pencil size={13} /> Edit</button>
-                          <button type="button" className="connector-btn" disabled={busy} onClick={() => toggleMailboxEnabled(item)}>
-                            {item.enabled ? <><Pause size={13} /> Pause</> : <><Play size={13} /> Enable</>}
-                          </button>
-                          <button type="button" className="connector-btn danger" disabled={busy} onClick={() => setConfirmRemove({ id: item.id, permanent: false })}>
-                            <Trash2 size={13} /> Delete
-                          </button>
-                        </>
-                      )}
-                    </span>
-                  </>
                 )}
-              </div>
-            ))}
-            {!status?.mailboxes.length && <div className="connector-empty"><Timer size={18} /> No source mailbox has been configured.</div>}
-          </div>
-        </section>
-      </>
+              </article>
+            )
+          })}
+          {!status?.mailboxes.length && <div className="connector-empty"><Timer size={18} /> No source mailbox has been configured.</div>}
+        </div>
+      </section>
     )}
   </section>
 }

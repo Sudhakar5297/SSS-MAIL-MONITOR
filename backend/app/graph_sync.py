@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, joinedload
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env.worker")
 
+from .alerts_engine import dispatch_due_alerts
 from .database import SessionLocal, engine
 from .models import AlertSchedule, Delivery, GraphSyncCursor, Mailbox, utc_now
 from .workflow import record_deliveries_received
@@ -971,6 +972,12 @@ def run_sync_cycle(graph_client: GraphClient) -> None:
                     mb_id,
                     error,
                 )
+
+        try:
+            dispatch_due_alerts(session)
+        except Exception as error:  # noqa: BLE001
+            session.rollback()
+            LOGGER.warning("Alert dispatch failed: %s", error)
 
 
 def run_worker(
