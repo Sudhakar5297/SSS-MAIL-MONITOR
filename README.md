@@ -1,109 +1,108 @@
 # SYSNET ONE | Mail Monitoring Centre
 
-A full-stack mail-monitoring prototype for approved Microsoft 365 source mailboxes.
+An enterprise mail SLA monitoring, escalation, and response platform for Microsoft 365 shared mailboxes.
 
-- **Frontend:** React 19 + Vite 8 dashboard
-- **API:** FastAPI + SQLAlchemy
-- **Database:** PostgreSQL 16 (`mail_monitor` schema)
-- **Ingestion:** Independent Microsoft Graph delta-sync worker
-- **Authentication:** Microsoft Entra ID, or temporary local login for development
+- **Frontend:** React 19 (`^19.3.1`) + Vite 8 (`^8.4.3`) + Tailwind CSS 4 (`^4.3.5`) + Lucide React
+- **API & Worker:** FastAPI (`0.168.4`) + Uvicorn (`0.58.0`) + SQLAlchemy (`2.1.10`) + Python 3.14+
+- **Database:** PostgreSQL 19 (`sysnet_mail_monitor`, `mail_monitor` schema) + SQLite for isolated unit tests
+- **Ingestion & Alerts:** Microsoft Graph delta-sync worker (`graph_sync.py`) + SMTP & Microsoft Teams escalation engine (`alerts_engine.py`)
+- **Authentication:** Dual-mode Microsoft Entra ID (SSO + MFA `amr` claim) and Direct Username/Password authentication
 
-The application tracks message metadata, mailbox health, acknowledgement SLA status, explicit portal acknowledgements, supervisor reopen actions, and immutable audit history. It does not store message bodies or attachments.
+The application monitors shared mailboxes (including all nested subfolders), enforces **10–20 minute Pending** and **≥ 20 minute Overdue (SLA Breached)** windows, supports in-app email reading, replying, forwarding, attachment downloads, and ticket creation, dispatches automated 5-minute repeat & L1/L2 supervisor escalation alerts via Mail (`.eml` attached) and Teams, tracks missed supervisor alerts, and maintains an immutable audit history.
 
-> The repository is not production-ready. Production startup is intentionally disabled until Graph integration, mailbox authorization, and operational controls are completed.
+---
 
 ## What is implemented
 
-- Dashboard, mailbox, pending delivery, acknowledgement, reopen, and audit-history views
-- Full dashboard shell with zero-state setup guidance when no mailbox grants exist
-- Professional dashboard header, source-health status, accurate alerts, and mailbox filter/sort controls
-- Database-backed Settings and functional Mailbox Connector onboarding with Graph access testing
-- Microsoft Entra RS256 token validation and database-backed mailbox grants
-- Application RBAC with editable system/custom roles, feature permissions, and named-principal assignments
-- Five-level role hierarchy: Super Administrator, Administrator, Supervisor, Engineer, and Management TV
-- Temporary username/password login for local development only
-- Database-backed direct-user creation and login through Settings → Users
-- Redesigned local/Entra sign-in screen with password visibility and authentication status feedback
-- Secure forgot-password view with Microsoft recovery handoff and local-admin guidance
-- Explicit acknowledgement by a named user; Outlook activity or replies do not acknowledge a delivery
-- Per-mailbox Graph delta cursors with bounded initial sync and a PostgreSQL advisory lock
-- Metadata-only Graph ingestion (`id`, `subject`, `from`, `receivedDateTime`, `isRead`, and `webLink`)
-- Independent delivery records when the same message appears in multiple monitored mailboxes
-- Pagination, optimistic concurrency, acknowledgement idempotency, and audit events
-- Durable escalation schedules, acknowledgement cancellation, reopen cycles, and retryable provider dispatch
-- Empty database on a fresh migration; no synthetic messages or simulation controls
+### Operations & Monitoring
+- **Operations Dashboard (`DashboardView.jsx`)**: 5 clickable KPI cards (*Total Mailboxes*, *Received Today*, *Pending Emails*, *Overdue Emails*, *Connected*), Mailbox Status Overview with category filters, SLA risk sorting, and 30-second server polling (default timezone `Asia/Singapore`, configurable in Admin Settings).
+- **Mailbox View (`MailboxView.jsx`)**: Responsive 2×4 filter bar (Search, Mailbox, Status, Connection, Date Range, From/To Time, Sort Arrival), Subfolder column, **Group Acknowledge** & **Group Delete** with row checkboxes, and soft-delete protection.
+- **In-App Email Reader, Reply & Ticket Modal (`EmailReaderModal.jsx`)**:
+  - Live on-demand fetch from Microsoft Graph (`GET /api/v1/deliveries/{id}/content`) without storing message bodies in PostgreSQL.
+  - Protected/masked **Message ID** with Reveal & Copy controls.
+  - **Reply**, **Reply All**, and **Forward** with auto-populated recipients, file attachments, and optional auto-acknowledge after send.
+  - Received attachment viewer and direct download (`/attachments/{attachment_id}`).
+  - **Create Ticket** action generating tracked `TKT-YYYYMMDD-XXXXXX` audit entries.
+- **TV Display Wallboard (`TvDisplayView.jsx`)**: Read-only operations wallboard with live SLA risk status.
+
+### SLA Breaches, Alerts & Escalations
+- **SLA Timing Policy**:
+  - `0–10 min`: Within SLA (`Within 10m`)
+  - `10–20 min`: **Pending**
+  - `≥ 20 min`: **Overdue (SLA Breached)**
+- **Automated Escalation Engine (`alerts_engine.py`)**:
+  - Dispatches branded HTML alert emails (with the original email attached as `.eml` via Graph `/$value`) and/or Microsoft Teams webhook cards to the **First-Level Supervisor** every **5 minutes** for unacknowledged overdue emails.
+  - **3-Repeat Escalation**: Automatically escalates to the **Next Higher-Level Supervisor** after 3 unacknowledged repeat alerts.
+  - **10-Alert Mailbox Escalation**: Automatically escalates to the **Next Higher-Level Supervisor** when a mailbox accumulates 10 supervisor alerts.
+- **SLA Breaches (`SlaBreachesView.jsx`)**: Per-mailbox breach counts, longest breach duration, active overdue list with in-app Open & Acknowledge, and CSV export.
+- **Alerts (`AlertsView.jsx`)**: Tracks dispatched alerts only (`dispatched_at IS NOT NULL`), including First-Level Supervisor, Higher-Level Supervisor escalation status, channel, repeats, alert duration, and time to fix.
+- **Missed Alerts (`MissedAlertsView.jsx`)**: Tracks first-level supervisor alerts not acknowledged within **5 minutes** of dispatch, with a live red sidebar badge, **No. of Alerts** column, response delay metrics, and CSV export.
+- **Reports (`ReportsView.jsx`)**: Interactive charts for mailbox SLA, pending/overdue trends, and CSV/printable exports.
+
+### Administration, RBAC & Connector
+- **History & Audit (`AuditHistoryView.jsx`)**: Immutable audit trail (*Received*, *Acknowledged*, *Reopened*, *Replied*, *Forwarded*, *Ticket Created*) with hover actor tooltips, read-only email viewer, supervisor Reopen with reason, and CSV export.
+- **Mailbox Connector (`MailboxConnectorView.jsx`)**: 3 dedicated tabs:
+  1. **Setup & Credentials**: Microsoft Graph app-only credentials + Mailbox/Subfolder onboarding with L1/L2 supervisor emails, alert channel (`Mail`, `Teams`, `Mail + Teams`), and Teams webhook override.
+  2. **Mail SMTP & Teams Alerts**: SMTP host, port, credentials (saved in `backend/.env.worker`), STARTTLS toggle, default Teams webhook URL, and **Test SMTP**.
+  3. **Connected Mailboxes**: Card-based management with Sync, Edit (thresholds, supervisors, channel, user assignments), Pause/Enable, Soft Delete, Restore, and Admin-only Permanent Delete.
+- **Admin Settings & RBAC (`AdminView.jsx`, `UsersManagementView.jsx`, `SettingsView.jsx`)**: Customizable roles & permission matrix, direct/Entra user management & mailbox allotment, and application settings (timezone, retention, SLA defaults).
+- **Authentication & Recovery (`SignInScreen.jsx`, `ForgotPasswordScreen.jsx`)**: Redesigned SYSNET ONE login and password-reset screens supporting Entra ID SSO + MFA, Direct Auth, and Dual Mode.
+
+---
 
 ## Repository layout
 
 ```text
 backend/
   app/
-    main.py             FastAPI routes and dashboard logic
-    auth.py             Entra and local authentication
-    authorization.py    Mailbox grant resolution
-    graph_sync.py       Microsoft Graph delta worker
-    database.py         SQLAlchemy/PostgreSQL setup
-    models.py           Database models
-    schemas.py          Request schemas
-    workflow.py         Acknowledgement and reopen workflow
+    main.py             FastAPI routes, dashboard, deliveries, RBAC, connector & alert APIs
+    auth.py             Entra ID (RS256 + MFA) and Direct/Local authentication
+    authorization.py    Role & mailbox grant resolution
+    graph_sync.py       Microsoft Graph delta worker, subfolder sync & MIME (.eml) fetch
+    alerts_engine.py    SMTP HTML + .eml attachment & Teams webhook escalation engine
+    database.py         SQLAlchemy / PostgreSQL setup
+    models.py           Database models (mail_monitor schema)
+    schemas.py          Pydantic request/response schemas
+    workflow.py         Acknowledgement and reopen state machine
   alembic/             Database migrations
-  tests/               Backend unit tests
+  tests/               Backend unit tests (58 unittest cases)
 frontend/
   src/
-    App.jsx             Main dashboard application
-    api/               API client
-    auth/              Entra and local auth clients
-    components/        Dashboard views and controls
+    App.jsx             Main application shell & 30-second poller
+    api/               API client (mailMonitor.js)
+    auth/              Entra MSAL & Direct auth clients
+    utils/             Timezone & SLA timing helpers (emailTime.js)
+    components/        Dashboard, MailboxView, EmailReaderModal, MissedAlertsView, etc.
 docs/
+  SYSNET_Mail_Monitor_Project_Documentation.xlsx
   uat-demo-deployment-specification.md
 ```
 
+---
+
 ## Requirements
 
-- Python 3.11+
-- Node.js 20.19+ or 22.12+
-- PostgreSQL 16 (directly installed local server or a separately managed server)
-- Microsoft Entra tenant for shared or UAT environments
+- **Python:** 3.11+ (tested on 3.14 / 3.15)
+- **Node.js & npm:** Node.js 22+ / v26.13.1, npm 11.20.0
+- **Database:** PostgreSQL 19 (local `127.0.0.1:5432` or managed server, DB `sysnet_mail_monitor`, schema `mail_monitor`)
+- **Microsoft Entra ID:** App registration with `Mail.Read`, `Mail.ReadWrite`, and `Mail.Send` (Application permissions + Admin Consent / Exchange RBAC for Applications) for Graph ingestion, MIME fetch, and in-app replies
+
+---
 
 ## Local development
 
-The API and frontend run separately. The API uses `backend/.env`; the frontend uses `frontend/.env`.
-
 ### 1. Configure environment files
-
-From the repository root:
 
 ```powershell
 Copy-Item backend\.env.example backend\.env
+Copy-Item backend\.env.worker.example backend\.env.worker
 Copy-Item frontend\.env.example frontend\.env
 ```
 
-Edit `backend/.env` with PostgreSQL settings. For temporary local login, set:
+- `backend/.env` holds `DATABASE_URL` (`postgresql+psycopg://postgres:<password>@127.0.0.1:5432/sysnet_mail_monitor`), `AUTH_MODE` (`local`, `direct`, `entra`, or `dual`), and Entra/Direct auth keys.
+- `backend/.env.worker` holds `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID`, `GRAPH_CLIENT_SECRET`, `GRAPH_POLL_INTERVAL_SECONDS`, and `SMTP_*` / `TEAMS_WEBHOOK_URL` (managed securely via the Mailbox Connector UI).
 
-```dotenv
-APP_ENV=development
-AUTH_MODE=local
-LOCAL_AUTH_USERNAME=local-dev
-LOCAL_AUTH_PASSWORD=REPLACE_WITH_PRIVATE_PASSWORD
-LOCAL_AUTH_SIGNING_KEY=REPLACE_WITH_RANDOM_VALUE_AT_LEAST_32_BYTES
-LOCAL_AUTH_DISPLAY_NAME=Local Development Operator
-```
-
-Generate a signing key with:
-
-```powershell
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-Set `VITE_AUTH_MODE=local` in `frontend/.env` for the local login mode. Restart both processes after changing environment files.
-
-### 2. Start PostgreSQL
-
-Start the local PostgreSQL 16 service using your operating system's service manager or pgAdmin.
-
-Create the database and role specified in `backend/.env`, or use an existing local PostgreSQL database. The default local URL is bound to `127.0.0.1` and is intended for development only.
-
-### 3. Install and start the API
+### 2. Start the backend API
 
 ```powershell
 python -m venv backend\.venv
@@ -114,11 +113,9 @@ python -m alembic upgrade head
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --env-file .env
 ```
 
-The API is available at `http://127.0.0.1:8000`; OpenAPI documentation is at `http://127.0.0.1:8000/docs`.
+On PostgreSQL startup, `lifespan` also ensures any newly added tables/columns exist via `Base.metadata.create_all` and `ALTER TABLE IF EXISTS ... ADD COLUMN IF NOT EXISTS`.
 
-### 4. Install and start the frontend
-
-In a second terminal:
+### 3. Start the frontend
 
 ```powershell
 Set-Location frontend
@@ -126,132 +123,58 @@ npm install
 npm run dev
 ```
 
-Vite serves the UI at `http://localhost:5173` and proxies `/api` requests to the API.
+Vite serves the UI at `http://localhost:5173` and proxies `/api` requests to `http://127.0.0.1:8000`.
 
-## Authentication and authorization
+---
 
-### Temporary local authentication
+## Database Export & Restore
 
-Local auth is available only when `APP_ENV=development` and `AUTH_MODE=local`. It creates a short-lived signed token for the configured username. It:
+Export from PostgreSQL (`sysnet_mail_monitor`):
 
-- Does not require an Entra tenant
-- Does not bypass mailbox grants
-- Must not be exposed to a shared network or used for UAT/production
+```bash
+# Compressed backup (.dump)
+pg_dump -h 127.0.0.1 -U postgres -d sysnet_mail_monitor -Fc -f sysnet_mail_monitor.dump
 
-The local identity has no mailbox access until matching database grants are provisioned.
-
-### Microsoft Entra
-
-For shared environments, register separate single-tenant applications:
-
-1. **API app:** expose the delegated `access_as_user` scope.
-2. **SPA app:** configure the exact local/UAT redirect URI and delegated permission for the API scope.
-
-Backend settings:
-
-```dotenv
-AUTH_MODE=entra
-ENTRA_TENANT_ID=REPLACE_WITH_TENANT_UUID
-ENTRA_API_AUDIENCE=REPLACE_WITH_API_APP_CLIENT_ID
-ENTRA_API_SCOPE=access_as_user
+# Restore backup
+pg_restore -h 127.0.0.1 -U postgres -d sysnet_mail_monitor --clean --if-exists sysnet_mail_monitor.dump
 ```
 
-Frontend build settings:
+*(Also back up `backend/.env` and `backend/.env.worker`, which store Graph & SMTP credentials outside PostgreSQL.)*
 
-```dotenv
-VITE_AUTH_MODE=entra
-VITE_ENTRA_TENANT_ID=REPLACE_WITH_TENANT_UUID
-VITE_ENTRA_CLIENT_ID=REPLACE_WITH_SPA_APP_CLIENT_ID
-VITE_ENTRA_API_SCOPE=api://REPLACE_WITH_API_APP_CLIENT_ID/access_as_user
-VITE_ENTRA_REDIRECT_URI=https://sysnet-mail-uat.example.internal
-```
-
-The API validates RS256 signatures, issuer, audience, tenant, token version, expiry, and delegated scope. It applies database-backed user/group grants to mailbox views and actions.
-
-Supported roles are `engineer`, `supervisor`, `admin`, and `management_tv`. Engineers can acknowledge; supervisors and admins can reopen. History is restricted to a supervisor/admin's full scope or an engineer's own actions.
-
-Group grants require group IDs in the signed API token's `groups` claim. Group-overage resolution is not implemented.
-
-## Microsoft Graph sync worker
-
-The worker is a separate process with its own environment file and Graph credentials:
-
-```powershell
-Copy-Item backend\.env.worker.example backend\.env.worker
-Set-Location backend
-python -m app.graph_sync
-```
-
-`backend/.env.worker` contains the worker's private PostgreSQL URL and:
-
-```dotenv
-GRAPH_TENANT_ID=REPLACE_WITH_TENANT_UUID
-GRAPH_CLIENT_ID=REPLACE_WITH_INGESTION_APP_CLIENT_ID
-GRAPH_CLIENT_SECRET=PROVIDE_FROM_SECRET_MANAGER
-GRAPH_POLL_INTERVAL_SECONDS=60
-```
-
-The worker:
-
-- Uses a separate confidential application credential
-- Requires PostgreSQL and refuses to run against SQLite
-- Uses a PostgreSQL advisory lock so only one worker instance advances cursors
-- Processes enabled rows in `mail_monitor.graph_sync_cursors`
-- Uses an explicit `initial_sync_from` timestamp for the first bounded delta
-- Stores opaque Graph delta links for subsequent syncs
-- Updates mailbox health and records per-cursor errors
-- Does not retrieve or store message bodies, attachments, or full headers
-
-Provision each mailbox/folder and its initial timestamp through an approved database process. A first delta is limited by Microsoft Graph's 5,000-message filtered-delta cap; validate mailbox volume and the selected historical range before enabling it.
-
-Never put the ingestion secret in the API environment or any `VITE_` frontend variable.
-
-## Database and migrations
-
-The API uses PostgreSQL with the `mail_monitor` schema. Apply migrations before starting the API:
-
-```powershell
-Set-Location backend
-python -m alembic upgrade head
-```
-
-Migrations are not run automatically at application startup.
-
-SQLite is used only by isolated unit tests and optional one-off development. The Graph worker requires PostgreSQL.
+---
 
 ## API overview
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `GET` | `/api/v1/health/live` | Process liveness |
-| `GET` | `/api/v1/health/ready` | Database and source readiness |
-| `POST` | `/api/v1/auth/local/login` | Temporary local login |
-| `POST` | `/api/v1/auth/local/users` | Create a direct local user |
-| `GET` | `/api/v1/auth/local/users` | List direct local users |
-| `GET` | `/api/v1/dashboard` | Scoped dashboard summary |
-| `GET` | `/api/v1/mailboxes` | Scoped mailbox inventory |
-| `GET` | `/api/v1/mailboxes/{mailbox_id}` | Scoped mailbox details |
-| `GET` | `/api/v1/deliveries` | Pending/acknowledged delivery list |
-| `POST` | `/api/v1/deliveries/{delivery_id}/ack` | Explicit acknowledgement |
-| `POST` | `/api/v1/deliveries/{delivery_id}/reopen` | Supervisor/admin reopen |
-| `GET` | `/api/v1/history` | Scoped audit history |
-| `GET` | `/api/v1/settings` | Scoped application settings |
-| `PUT` | `/api/v1/settings` | Update application settings |
-| `GET` | `/api/v1/rbac/catalog` | Roles, feature permissions, and principals |
-| `POST` | `/api/v1/rbac/roles` | Create a custom role |
-| `PUT` | `/api/v1/rbac/roles/{role_id}/permissions` | Update role permissions |
-| `POST` | `/api/v1/rbac/principals` | Add a named principal |
-| `POST` | `/api/v1/rbac/principals/{principal_id}/roles` | Assign a role |
-| `GET` | `/api/v1/connectors/status` | Graph credential and mailbox status |
-| `PUT` | `/api/v1/connectors/credentials` | Save protected worker Graph credentials |
-| `POST` | `/api/v1/connectors/test` | Test Graph folder and delta access |
-| `POST` | `/api/v1/connectors/mailboxes` | Configure a monitored mailbox and folder |
+| `GET` | `/api/v1/health/live`, `/ready` | Liveness & database readiness |
+| `POST` | `/api/v1/auth/local/login`, `/users` | Direct/local login & user management |
+| `GET` | `/api/v1/dashboard` | Scoped dashboard KPIs, mailbox stats & `missedAlertsCount` |
+| `GET` | `/api/v1/deliveries` | Filtered email deliveries |
+| `GET` | `/api/v1/deliveries/{id}/content` | Live Graph email body, Message ID & attachments |
+| `GET` | `/api/v1/deliveries/{id}/attachments/{att_id}` | Download received email attachment |
+| `POST` | `/api/v1/deliveries/{id}/reply` | Reply / Reply All / Forward via Microsoft Graph |
+| `POST` | `/api/v1/deliveries/{id}/ticket` | Create tracked support ticket (`TKT-...`) |
+| `POST` | `/api/v1/deliveries/{id}/ack`, `/reopen` | Explicit acknowledgement & supervisor reopen |
+| `POST` | `/api/v1/deliveries/bulk-acknowledge`, `/bulk-delete` | Group acknowledge & group soft-delete |
+| `DELETE` | `/api/v1/deliveries/{id}` | Soft delete (or permanent delete for Admin/Super Admin) |
+| `GET` | `/api/v1/history` | Scoped immutable audit history |
+| `GET` | `/api/v1/alerts`, `/api/v1/alerts/missed` | Dispatched alerts (L1/L2) & missed alerts (>5m) |
+| `GET/PUT` | `/api/v1/connectors/smtp`, `POST .../test` | SMTP & Teams webhook config & test email |
+| `GET/POST/PATCH/DELETE` | `/api/v1/connectors/mailboxes` | Onboard, edit, pause, soft-delete & restore mailboxes |
+| `GET/POST/PUT/DELETE` | `/api/v1/rbac/*` | Roles, permissions & principal assignments |
 
-Protected routes require a bearer token. Mailbox data and actions are denied unless matching database grants exist.
+---
 
-## Checks
+## Verification Checks
 
-Frontend:
+**Backend (`unittest` — 58 tests):**
+
+```powershell
+backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests
+```
+
+**Frontend (`oxlint` + `vite build`):**
 
 ```powershell
 Set-Location frontend
@@ -259,31 +182,4 @@ npm run lint
 npm run build
 ```
 
-Backend:
-
-```powershell
-python -m unittest discover -s backend\tests
-```
-
-The backend workflow tests use isolated SQLite databases.
-
-## Current boundaries
-
-- Mailbox onboarding, grant administration, and production operational controls are not implemented
-- Exchange Application RBAC and Graph permissions must be validated administratively
-- No approved Teams/email alert provider or scheduled dispatch process is configured
-- No audited export endpoint is implemented
-- `APP_ENV=production` deliberately prevents API startup
-- The 15-minute default acknowledgement SLA is not an approved policy
-- No scale, availability, recovery-time, or recovery-point targets have been benchmarked
-
-For internal UAT topology, sizing, network, configuration, and deployment guidance, see [the UAT deployment specification](docs/uat-demo-deployment-specification.md).
-
-## Start Backend
-python -m alembic upgrade head
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --env-file .env
-
-## Start Frontend
-cd frontend
-npm run dev
-
+For UAT server deployment (`Nginx` + `systemd`), see [the UAT deployment specification](docs/uat-demo-deployment-specification.md) and [the project documentation workbook](docs/SYSNET_Mail_Monitor_Project_Documentation.xlsx).
