@@ -1998,9 +1998,9 @@ body, #root .app-shell, #root .app-body, #root .main-content {
 }
 
 #root .email-reader-modal {
-  width: min(880px, 96vw);
-  height: min(88vh, 820px);
-  max-height: calc(100vh - 28px);
+  width: min(1000px, 96vw);
+  height: min(94vh, 920px);
+  max-height: calc(100vh - 20px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2055,8 +2055,8 @@ body, #root .app-shell, #root .app-body, #root .main-content {
 }
 
 #root .email-reader-body {
-  flex: 1 1 0;
-  min-height: 120px;
+  flex: 1 1 80px;
+  min-height: 60px;
   overflow-y: auto;
   background: #ffffff;
 }
@@ -2066,7 +2066,7 @@ body, #root .app-shell, #root .app-body, #root .main-content {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  min-height: 180px;
+  min-height: 120px;
   color: var(--muted);
   font-size: 13px;
 }
@@ -2074,7 +2074,7 @@ body, #root .app-shell, #root .app-body, #root .main-content {
 #root .email-reader-iframe {
   width: 100%;
   height: 100%;
-  min-height: 240px;
+  min-height: 0;
   border: 0;
   display: block;
 }
@@ -2223,8 +2223,8 @@ body, #root .app-shell, #root .app-body, #root .main-content {
 
 #root .email-compose-panel,
 #root .email-ticket-panel {
-  flex-shrink: 0;
-  max-height: 44vh;
+  flex: 0 1 auto;
+  max-height: 48vh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

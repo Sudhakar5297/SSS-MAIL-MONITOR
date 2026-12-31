@@ -69,13 +69,17 @@ class AlertsEngineTests(unittest.TestCase):
 
         sent_emails = []
 
-        def fake_send(_cfg, to_email, subject, _body, _html=None):
-            sent_emails.append((to_email, subject))
+        def fake_send(_cfg, to_email, subject, _body, body_html=None, attachments=None):
+            sent_emails.append((to_email, subject, body_html, attachments))
+
+        class FakeMimeClient:
+            def get_message_mime(self, _mailbox, _msg_id):
+                return b"Subject: Urgent outage\r\n\r\nOriginal email body"
 
         with patch("backend.app.alerts_engine.send_smtp_email", side_effect=fake_send):
-            r1 = dispatch_due_alerts(self.session, now=t0, smtp_loader=lambda: self.smtp)
-            r2 = dispatch_due_alerts(self.session, now=t0 + timedelta(minutes=5), smtp_loader=lambda: self.smtp)
-            r3 = dispatch_due_alerts(self.session, now=t0 + timedelta(minutes=10), smtp_loader=lambda: self.smtp)
+            r1 = dispatch_due_alerts(self.session, now=t0, smtp_loader=lambda: self.smtp, graph_client=FakeMimeClient())
+            r2 = dispatch_due_alerts(self.session, now=t0 + timedelta(minutes=5), smtp_loader=lambda: self.smtp, graph_client=FakeMimeClient())
+            r3 = dispatch_due_alerts(self.session, now=t0 + timedelta(minutes=10), smtp_loader=lambda: self.smtp, graph_client=FakeMimeClient())
 
         self.assertEqual(r1["dispatched"], 1)
         self.assertEqual(r2["dispatched"], 1)
@@ -83,6 +87,8 @@ class AlertsEngineTests(unittest.TestCase):
         self.assertEqual(r3["escalatedRepeats"], 1)
         self.assertEqual(sent_emails[-1][0], "l2@example.com")
         self.assertIn("3 REPEATS", sent_emails[-1][1])
+        self.assertIn("SYSNET ONE", sent_emails[0][2])
+        self.assertEqual(sent_emails[0][3][0][0], "Urgent outage.eml")
 
         missed = _missed_alerts_rows(self.session, {self.mailbox.id}, t0 + timedelta(minutes=6))
         self.assertEqual(len(missed), 1)
@@ -105,7 +111,7 @@ class AlertsEngineTests(unittest.TestCase):
         self.session.commit()
 
         sent_emails = []
-        with patch("backend.app.alerts_engine.send_smtp_email", side_effect=lambda _c, to, subj, _b, _h=None: sent_emails.append((to, subj))):
+        with patch("backend.app.alerts_engine.send_smtp_email", side_effect=lambda _c, to, subj, _b, body_html=None, attachments=None: sent_emails.append((to, subj))):
             res = dispatch_due_alerts(self.session, now=t0, smtp_loader=lambda: self.smtp)
 
         self.assertEqual(res["escalatedMailbox"], 1)

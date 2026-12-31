@@ -307,6 +307,24 @@ class GraphClient:
         })
         return self._read_json(request, retry=True)
 
+    def get_message_mime(self, mailbox_email: str, provider_message_id: str) -> bytes:
+        mailbox = quote(mailbox_email, safe="")
+        message_id = quote(provider_message_id, safe="")
+        url = f"{GRAPH_ROOT}/users/{mailbox}/messages/{message_id}/$value"
+        self._validate_graph_url(url)
+        request = Request(url, headers={
+            "Authorization": f"Bearer {self._get_token()}",
+            "Accept": "*/*",
+            "Prefer": 'IdType="ImmutableId"',
+        })
+        try:
+            with urlopen(request, timeout=20) as response:
+                return response.read()
+        except HTTPError as error:
+            raise self._parse_http_error(error) from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise GraphSyncError("Microsoft Graph could not be reached for MIME export.") from error
+
     def _raise_send_forbidden(self, send_error: GraphSyncError) -> None:
         roles = self._token_roles()
         roles_text = ", ".join(roles) if roles else "none"
@@ -974,7 +992,7 @@ def run_sync_cycle(graph_client: GraphClient) -> None:
                 )
 
         try:
-            dispatch_due_alerts(session)
+            dispatch_due_alerts(session, graph_client=graph_client)
         except Exception as error:  # noqa: BLE001
             session.rollback()
             LOGGER.warning("Alert dispatch failed: %s", error)

@@ -74,11 +74,30 @@ export default function AlertsView({ alerts = [], mailboxes = [] }) {
   }, [filtered])
 
   const exportCsv = () => {
-    const header = ['Mailbox', 'Email', 'Subject', 'Status', 'Attempts', 'Alert Duration', 'Time to Fix', 'Triggered At', 'Acknowledged By', 'Error']
+    const header = [
+      'Mailbox',
+      'Email',
+      'Subject',
+      'First-Level Supervisor',
+      'Higher-Level Supervisor',
+      'Higher-Level Escalated',
+      'Channel',
+      'Status',
+      'Alerts Sent',
+      'Alert Duration',
+      'Time to Fix',
+      'First Sent At',
+      'Acknowledged By',
+      'Error',
+    ]
     const rows = filtered.map((a) => [
       a.mailboxName,
       a.mailboxEmail,
       a.subject,
+      a.firstLevelSupervisorEmail || '—',
+      a.higherLevelSupervisorEmail || '—',
+      a.higherLevelNotified ? 'Yes' : 'No',
+      (a.channel || 'mail').toUpperCase(),
       a.status,
       a.attempts,
       formatDuration(a.alertDurationSeconds),
@@ -209,18 +228,20 @@ export default function AlertsView({ alerts = [], mailboxes = [] }) {
       </section>
 
       <section className="panel connector-configured-list">
-        <div className="panel-heading"><div><h2>Alert log</h2><p>Detailed history of alert schedules and resolution times</p></div></div>
+        <div className="panel-heading"><div><h2>Sent alerts log</h2><p>Only emails for which supervisor or higher-level alerts were actually dispatched</p></div></div>
         <div className="table-scroll">
           <table className="attention-table" style={{ width: '100%' }}>
             <thead>
               <tr>
                 <th>Mailbox</th>
                 <th>Subject</th>
-                <th>Status</th>
-                <th>Attempts</th>
+                <th>First-Level Supervisor</th>
+                <th>Higher-Level Supervisor</th>
+                <th>Channel</th>
+                <th>Alerts Sent</th>
                 <th>Alert Duration</th>
                 <th>Time to Fix</th>
-                <th>Triggered At</th>
+                <th>First Sent At</th>
                 <th>Resolution / Note</th>
               </tr>
             </thead>
@@ -229,12 +250,23 @@ export default function AlertsView({ alerts = [], mailboxes = [] }) {
                 <tr key={item.id}>
                   <td><span className="table-mailbox">{item.mailboxName}</span></td>
                   <td><span className="table-subject">{item.subject || '(no subject)'}</span></td>
+                  <td>{item.firstLevelSupervisorEmail || '—'}</td>
                   <td>
-                    <span className={`mv-badge ${item.status === 'dispatched' ? 'pending' : item.status === 'failed' ? 'overdue' : item.status === 'cancelled' ? 'neutral' : 'connected'}`}>
-                      {item.status}
+                    {item.higherLevelNotified ? (
+                      <div>
+                        <span className="mv-badge overdue" style={{ marginRight: 6 }}>Escalated</span>
+                        <small style={{ color: '#0f172a', fontWeight: 600 }}>{item.higherLevelSupervisorEmail || 'Teams'}</small>
+                      </div>
+                    ) : (
+                      <span style={{ color: '#94a3b8' }}>—</span>
+                    )}
+                  </td>
+                  <td><span className="mv-badge neutral" style={{ textTransform: 'uppercase' }}>{item.channel || 'mail'}</span></td>
+                  <td>
+                    <span className={`mv-badge ${(item.attempts ?? 0) >= 3 ? 'overdue' : 'pending'}`}>
+                      {item.attempts}
                     </span>
                   </td>
-                  <td>{item.attempts}</td>
                   <td>{formatDuration(item.alertDurationSeconds)}</td>
                   <td>{formatDuration(item.fixSeconds)}</td>
                   <td>{formatAppDateTime(item.dispatchedAt || item.dueAt)}</td>
@@ -246,7 +278,7 @@ export default function AlertsView({ alerts = [], mailboxes = [] }) {
                 </tr>
               ))}
               {filtered.length === 0 && (
-                <tr><td colSpan={8} style={{ textAlign: 'center', color: '#64748b', padding: 24 }}>No alerts match your filters.</td></tr>
+                <tr><td colSpan={10} style={{ textAlign: 'center', color: '#64748b', padding: 24 }}>No alerts have been sent yet matching your filters.</td></tr>
               )}
             </tbody>
           </table>

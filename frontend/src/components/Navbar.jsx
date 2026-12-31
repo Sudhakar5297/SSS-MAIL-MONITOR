@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Bell, ChevronDown, LogOut, Mail, ShieldCheck, TriangleAlert } from 'lucide-react'
+import { Bell, ChevronDown, LogOut, Mail, ShieldCheck, TriangleAlert, Volume2, VolumeX } from 'lucide-react'
  
-export default function Navbar({ lastUpdated, overdueCount, pendingCount, connectedCount, totalMailboxes, sourceMode, onRefresh, refreshing, userName, userEmail, userRole, onSignOut }) {
+export default function Navbar({ lastUpdated, overdueCount, pendingCount, connectedCount, totalMailboxes, sourceMode, onRefresh, refreshing, soundEnabled = true, onToggleSound, userName, userEmail, userRole, onSignOut }) {
   const [sidebarWidth, setSidebarWidth] = useState(220)
   const [openMenu, setOpenMenu] = useState('')
   const toggle = (menu) => setOpenMenu((current) => (current === menu ? '' : menu))
@@ -40,6 +40,16 @@ export default function Navbar({ lastUpdated, overdueCount, pendingCount, connec
           <Mail size={17} />
           <span>{connectedCount}/{totalMailboxes}</span>
           <span aria-hidden="true" style={{ width: 8, height: 8, borderRadius: '50%', background: liveColor }} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          onClick={() => onToggleSound?.()}
+          title={soundEnabled ? 'Notification sound is on (click to mute)' : 'Notification sound is muted (click to unmute)'}
+          aria-label={soundEnabled ? 'Mute notification sound' : 'Unmute notification sound'}
+          aria-pressed={soundEnabled}
+        >
+          {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
         </button>
         <div className="notification-wrap">
           <button type="button" className="icon-button notification-button" aria-label={`${overdueCount} overdue email notifications`} aria-expanded={openMenu === 'alerts'} onClick={() => toggle('alerts')}>

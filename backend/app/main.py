@@ -3015,8 +3015,13 @@ def list_alerts(
         select(AlertSchedule)
         .options(joinedload(AlertSchedule.delivery).joinedload(Delivery.mailbox))
         .join(AlertSchedule.delivery)
-        .where(Delivery.mailbox_id.in_(scoped_ids))
-        .order_by(AlertSchedule.due_at.desc(), AlertSchedule.id.desc())
+        .where(
+            Delivery.mailbox_id.in_(scoped_ids),
+            Delivery.deleted_at.is_(None),
+            AlertSchedule.dispatched_at.is_not(None),
+            AlertSchedule.attempts > 0,
+        )
+        .order_by(AlertSchedule.dispatched_at.desc(), AlertSchedule.id.desc())
         .limit(limit)
     ).unique().all()
 
@@ -3032,6 +3037,7 @@ def list_alerts(
             if delivery.acknowledged_at and start_ts
             else None
         )
+        higher_notified = int(schedule.escalation_level or 1) >= 2
         items.append({
             "id": schedule.id,
             "deliveryId": schedule.delivery_id,
@@ -3041,6 +3047,11 @@ def list_alerts(
             "subject": delivery.subject,
             "senderName": delivery.sender_name,
             "senderAddress": delivery.sender_address,
+            "firstLevelSupervisorEmail": schedule.recipient or mailbox.first_level_supervisor_email or "",
+            "higherLevelSupervisorEmail": mailbox.higher_level_supervisor_email or "",
+            "higherLevelNotified": higher_notified,
+            "escalationLevel": int(schedule.escalation_level or 1),
+            "channel": schedule.channel or mailbox.alert_channel or "mail",
             "status": schedule.status,
             "sequence": schedule.sequence,
             "attempts": schedule.attempts,

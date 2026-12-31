@@ -1,5 +1,6 @@
-import { KeyRound, LogOut, SlidersHorizontal, UserRound } from 'lucide-react'
+import { KeyRound, LogOut, SlidersHorizontal, UserRound, Volume2 } from 'lucide-react'
 import { useState } from 'react'
+import { playNotificationSound } from '../utils/notificationSound.js'
 
 const tabs = [
   ['profile', 'Profile', UserRound],
@@ -13,7 +14,7 @@ const readStartPage = () => {
 }
 
 // onChangeUsername and onChangePassword need backend endpoints. Forms stay disabled until both are passed in.
-export default function AccountSettingsView({ account, directMode, onSignOut, onChangeUsername, onChangePassword }) {
+export default function AccountSettingsView({ account, directMode, onSignOut, onChangeUsername, onChangePassword, soundEnabled = true, onToggleSound }) {
   const [tab, setTab] = useState('profile')
   const [username, setUsername] = useState('')
   const [passwords, setPasswords] = useState({ current: '', next: '', confirm: '' })
@@ -81,7 +82,27 @@ export default function AccountSettingsView({ account, directMode, onSignOut, on
 
       {tab === 'preferences' && <>
         <h2>Preferences</h2>
-        <div className="connector-form-grid"><label>Page to open after sign-in<select value={startPage} onChange={changeStartPage}><option value="dashboard">Dashboard</option><option value="mailboxes">Mailbox View</option></select></label></div>
+        <div className="connector-form-grid">
+          <label>Page to open after sign-in<select value={startPage} onChange={changeStartPage}><option value="dashboard">Dashboard</option><option value="mailboxes">Mailbox View</option></select></label>
+        </div>
+        <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid #e2e8f0', display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', justifyContent: 'space-between' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 14 }}>
+            <input
+              type="checkbox"
+              checked={soundEnabled}
+              onChange={(event) => onToggleSound?.(event.target.checked)}
+            />
+            <span>Play professional chime on new email or alert notifications</span>
+          </label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="export-button" onClick={() => playNotificationSound('email', { force: true })}>
+              <Volume2 size={14} /> Test Email Chime
+            </button>
+            <button type="button" className="export-button" onClick={() => playNotificationSound('alert', { force: true })}>
+              <Volume2 size={14} /> Test Alert Chime
+            </button>
+          </div>
+        </div>
       </>}
 
       {tab === 'session' && <>
